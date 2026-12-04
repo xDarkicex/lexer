@@ -1870,12 +1870,23 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 				}
 				if p.curr.Kind == lexer.KindColon {
 					p.advance()
-					if p.curr.Kind == lexer.KindIdentifier {
+					if isEdgeTypeWordToken(p.src, p.curr) {
 						e.TypeStart = p.curr.Start
 						e.TypeEnd = p.curr.End
 						p.advance()
 					} else {
 						return NodeRef{}, fmt.Errorf("expected edge type after colon")
+					}
+					for p.curr.Kind == lexer.KindPipe {
+						p.advance()
+						if p.curr.Kind == lexer.KindColon {
+							p.advance()
+						}
+						if !isEdgeTypeWordToken(p.src, p.curr) {
+							return NodeRef{}, fmt.Errorf("expected edge type after '|'")
+						}
+						e.ExtraTypes = append(e.ExtraTypes, ColumnRef{Start: p.curr.Start, End: p.curr.End})
+						p.advance()
 					}
 				}
 				// Property-map sugar: [r:RELATES {weight > 0.5, type: 'strong'}].
@@ -3564,13 +3575,16 @@ func (p *Parser) parseInsertGraphEdgeStmt() error {
 				}
 			case "properties", "property":
 				stmt.PropertiesExpr = value
-				if value.Kind != NodeKindString {
-					return fmt.Errorf("GRAPH_EDGES properties must be a JSON string literal")
+				if value.Kind == NodeKindString {
+					literal := p.doc.Strings[value.ID]
+					stmt.PropertiesStart = literal.Start + 1
+					stmt.PropertiesEnd = literal.End - 1
+					stmt.HasProperties = true
+				} else if isParamValueRef(p.doc, p.src, value) {
+					stmt.HasProperties = true
+				} else {
+					return fmt.Errorf("GRAPH_EDGES properties must be a JSON string literal or parameter")
 				}
-				literal := p.doc.Strings[value.ID]
-				stmt.PropertiesStart = literal.Start + 1
-				stmt.PropertiesEnd = literal.End - 1
-				stmt.HasProperties = true
 			default:
 				return fmt.Errorf("unsupported GRAPH_EDGES column %q", columns[field])
 			}
@@ -3831,6 +3845,13 @@ func (p *Parser) parseCreateTableAfterTable(graph bool) error {
 					return err
 				}
 				stmt.ForeignKeys = append(stmt.ForeignKeys, fk)
+			case lexer.KindUnique:
+				uc, err := p.parseTableLevelUnique()
+				if err != nil {
+					return err
+				}
+				uc.NameStart, uc.NameEnd = nameStart, nameEnd
+				stmt.UniqueConstraints = append(stmt.UniqueConstraints, uc)
 			case lexer.KindCheck:
 				chk, err := p.parseCheckConstraint()
 				if err != nil {
@@ -3876,6 +3897,19 @@ func (p *Parser) parseCreateTableAfterTable(graph bool) error {
 				seenConstraintNames[name] = true
 			}
 			stmt.ForeignKeys = append(stmt.ForeignKeys, fk)
+			if p.curr.Kind == lexer.KindComma {
+				p.advance()
+			}
+			continue
+		}
+
+		// Table-level UNIQUE without named constraint
+		if p.curr.Kind == lexer.KindUnique {
+			uc, err := p.parseTableLevelUnique()
+			if err != nil {
+				return err
+			}
+			stmt.UniqueConstraints = append(stmt.UniqueConstraints, uc)
 			if p.curr.Kind == lexer.KindComma {
 				p.advance()
 			}
@@ -3968,7 +4002,7 @@ func (p *Parser) parseCreateEdgeTypeStmt() error {
 		return fmt.Errorf("expected TYPE after CREATE EDGE")
 	}
 	p.advance() // edge type name
-	if p.curr.Kind != lexer.KindIdentifier {
+	if !isEdgeTypeWordToken(p.src, p.curr) {
 		return fmt.Errorf("expected edge type name after CREATE EDGE TYPE")
 	}
 	stmt := CreateEdgeTypeStmt{NameStart: p.curr.Start, NameEnd: p.curr.End}
@@ -3980,6 +4014,63 @@ func (p *Parser) parseCreateEdgeTypeStmt() error {
 	}
 	p.doc.CreateEdgeTypeStmts = append(p.doc.CreateEdgeTypeStmts, stmt)
 	return nil
+}
+
+func (p *Parser) parseTableLevelUnique() (UniqueConstraint, error) {
+	uc := UniqueConstraint{}
+	p.advance() // UNIQUE
+	if err := p.expect(lexer.KindLeftParen); err != nil {
+		return uc, fmt.Errorf("expected '(' after UNIQUE: %w", err)
+	}
+	if !isColumnToken(p.curr.Kind) {
+		return uc, fmt.Errorf("expected column name in UNIQUE constraint")
+	}
+	for {
+		if !isColumnToken(p.curr.Kind) {
+			return uc, fmt.Errorf("expected column name in UNIQUE constraint")
+		}
+		ref := ColumnRef{Start: p.curr.Start, End: p.curr.End}
+		for _, existing := range uc.Columns {
+			if bytes.EqualFold(p.src[existing.Start:existing.End], p.src[ref.Start:ref.End]) {
+				return uc, fmt.Errorf("duplicate column %q in UNIQUE constraint", string(p.src[ref.Start:ref.End]))
+			}
+		}
+		uc.Columns = append(uc.Columns, ref)
+		p.advance()
+		if p.curr.Kind != lexer.KindComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(lexer.KindRightParen); err != nil {
+		return uc, fmt.Errorf("expected ')' after UNIQUE columns: %w", err)
+	}
+	return uc, nil
+}
+
+func isEdgeTypeWordToken(src []byte, tok lexer.Token) bool {
+	if tok.Kind == lexer.KindIdentifier {
+		return true
+	}
+	if tok.Kind == lexer.KindEOF || tok.Kind == lexer.KindString || tok.Kind == lexer.KindEscapeString || tok.Kind == lexer.KindNumber {
+		return false
+	}
+	if tok.End <= tok.Start || int(tok.End) > len(src) {
+		return false
+	}
+	b := src[tok.Start]
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isParamValueRef(doc *QueryDoc, src []byte, ref NodeRef) bool {
+	if ref.Kind != NodeKindIdentifier || ref.ID < 0 || int(ref.ID) >= len(doc.Identifiers) {
+		return false
+	}
+	id := doc.Identifiers[ref.ID]
+	if id.End <= id.Start || int(id.End) > len(src) {
+		return false
+	}
+	return src[id.Start] == '$' || src[id.Start] == '@'
 }
 
 // parseFKColumnList parses (col1, col2, ...) and returns column references.

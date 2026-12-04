@@ -593,12 +593,13 @@ type MergeAssignment struct {
 
 // Edge represents -[e]- or -> graph connections, with optional type annotation.
 type Edge struct {
-	ID        int32
-	Alias     uint32 // Offset to alias (e.g., 'e' in -[e]->)
-	AliasEnd  uint32
-	TypeStart uint32 // Offset to edge type identifier (e.g., 'KNOWS' in [e:KNOWS]), 0 if no type
-	TypeEnd   uint32
-	Direction int8 // -1: left, 0: undirected, 1: right
+	ID         int32
+	Alias      uint32 // Offset to alias (e.g., 'e' in -[e]->)
+	AliasEnd   uint32
+	TypeStart  uint32 // Offset to primary edge type identifier (e.g., 'KNOWS' in [e:KNOWS]), 0 if no type
+	TypeEnd    uint32
+	ExtraTypes []ColumnRef // Additional edge types in pipe-OR patterns (e.g., B, C in [:A|B|C])
+	Direction  int8        // -1: left, 0: undirected, 1: right
 
 	// Path quantifier: controls hop count for multi-hop traversals.
 	// No quantifier (default): QuantMin=0, QuantMax=0 → exactly 1 hop.
@@ -841,13 +842,21 @@ type SubqueryExpr struct {
 
 // CreateTableStmt represents CREATE TABLE name (col1 type1, col2 type2, ...).
 type CreateTableStmt struct {
-	TableStart       uint32
-	TableEnd         uint32
-	Graph            bool // CREATE GRAPH TABLE; records become graph vertices.
-	Columns          []ColumnDef
-	ForeignKeys      []ForeignKeyConstraint
-	PrimaryKey       *PrimaryKeyConstraint
-	CheckConstraints []CheckConstraint
+	TableStart        uint32
+	TableEnd          uint32
+	Graph             bool // CREATE GRAPH TABLE; records become graph vertices.
+	Columns           []ColumnDef
+	ForeignKeys       []ForeignKeyConstraint
+	PrimaryKey        *PrimaryKeyConstraint
+	UniqueConstraints []UniqueConstraint
+	CheckConstraints  []CheckConstraint
+}
+
+// UniqueConstraint represents a table-level UNIQUE (col1, col2, ...) constraint.
+type UniqueConstraint struct {
+	NameStart uint32
+	NameEnd   uint32
+	Columns   []ColumnRef
 }
 
 // CreateEdgeTypeStmt represents CREATE EDGE TYPE name. The database assigns
