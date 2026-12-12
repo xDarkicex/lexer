@@ -19,6 +19,7 @@ package lexer
 
 import (
 	"encoding/binary"
+	"math"
 )
 
 // Kind enumerates token types emitted by the lexer.
@@ -252,8 +253,9 @@ type Scanner struct {
 	failed bool
 }
 
-// New returns a Scanner over src. The scanner keeps a slice header only;
-// it does not retain src beyond the call.
+// New returns a Scanner that references src without copying it. The scanner
+// retains src until Reset or until the scanner becomes unreachable.
+// Sources longer than 2^32-1 bytes produce a single KindError token.
 func New(src []byte) *Scanner {
 	return &Scanner{src: src}
 }
@@ -267,10 +269,15 @@ func (s *Scanner) Reset(src []byte) {
 	s.failed = false
 }
 
-// Next advances and returns the next token. Returns (Token{}, false) on EOF.
+// Next advances and returns the next token. It returns KindEOF and false
+// after the last token.
 func (s *Scanner) Next() (Token, bool) {
 	if s.failed {
 		return Token{Kind: KindEOF}, false
+	}
+	if uint64(len(s.src)) > math.MaxUint32 {
+		s.failed = true
+		return Token{Kind: KindError}, true
 	}
 	if int(s.pos) >= len(s.src) {
 		return Token{Kind: KindEOF}, false
@@ -281,7 +288,7 @@ func (s *Scanner) Next() (Token, bool) {
 
 	// 0. SQL comments — treated as whitespace so the parser skips them.
 	//    Handles both line comments (-- ...) and block comments (/* ... */).
-	if c == '-' && int(s.pos)+1 < len(s.src) && s.src[s.pos+1] == '-' {
+	if c == '-' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '-' && !s.anonymousEdgeAt(int(start)) {
 		// Line comment: skip to end of line
 		s.pos += 2
 		for int(s.pos) < len(s.src) && s.src[s.pos] != '\n' {
@@ -289,11 +296,11 @@ func (s *Scanner) Next() (Token, bool) {
 		}
 		return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
 	}
-	if c == '/' && int(s.pos)+1 < len(s.src) && s.src[s.pos+1] == '*' {
+	if c == '/' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '*' {
 		// Block comment: skip to closing */
 		s.pos += 2
 		closed := false
-		for int(s.pos)+1 < len(s.src) {
+		for int(s.pos) < len(s.src)-1 {
 			if s.src[s.pos] == '*' && s.src[s.pos+1] == '/' {
 				s.pos += 2
 				closed = true
@@ -394,15 +401,10 @@ func (s *Scanner) Next() (Token, bool) {
 				}
 				return Token{Start: start, End: s.pos, Kind: KindArrowLeft}, true
 			case '#':
-				if int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '>' {
+				if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '>' {
 					s.pos += 2
 					return Token{Start: start, End: s.pos, Kind: KindIPDist}, true
 				}
-				if int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '-' {
-					s.pos += 2
-					return Token{Start: start, End: s.pos, Kind: KindJSONDelete}, true
-				}
-				return Token{Start: start, End: s.pos - 1, Kind: KindLessThan}, true
 			case '=':
 				s.pos++
 				if int(s.pos) < len(s.src) && s.src[s.pos] == '>' {
@@ -448,7 +450,7 @@ func (s *Scanner) Next() (Token, bool) {
 		// prefix out of the token span and retain the distinct kind in the
 		// AST so \n/\t decoding is explicit rather than changing ordinary
 		// string semantics.
-		if int(s.pos)+1 < len(s.src) && s.src[s.pos+1] == '\'' {
+		if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '\'' {
 			s.pos++ // move to opening quote
 			return s.scanString(start, KindEscapeString)
 		}
@@ -461,7 +463,7 @@ func (s *Scanner) Next() (Token, bool) {
 		closed := false
 		for int(s.pos) < len(s.src) {
 			if s.src[s.pos] == '"' {
-				if int(s.pos)+1 < len(s.src) && s.src[s.pos+1] == '"' {
+				if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '"' {
 					s.pos += 2
 					continue
 				}
@@ -505,15 +507,15 @@ func (s *Scanner) Next() (Token, bool) {
 		}
 		return Token{Start: start, End: s.pos, Kind: KindDollar}, true
 	case '@':
-		if int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '@' {
+		if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '@' {
 			s.pos += 2
 			return Token{Start: start, End: s.pos, Kind: KindFTSMatch}, true
 		}
-		if int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '?' {
+		if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '?' {
 			s.pos += 2
 			return Token{Start: start, End: s.pos, Kind: KindJSONPathExists}, true
 		}
-		if int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '>' {
+		if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '>' {
 			s.pos += 2
 			return Token{Start: start, End: s.pos, Kind: KindJSONContains}, true
 		}
@@ -572,7 +574,7 @@ func (s *Scanner) Next() (Token, bool) {
 	if c >= '0' && c <= '9' {
 		for int(s.pos) < len(s.src) {
 			b := s.src[s.pos]
-			if (b >= '0' && b <= '9') || (b == '.' && !(int(s.pos+1) < len(s.src) && s.src[s.pos+1] == '.')) {
+			if (b >= '0' && b <= '9') || (b == '.' && !(int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '.')) {
 				s.pos++
 			} else {
 				break
@@ -883,6 +885,26 @@ func (s *Scanner) Next() (Token, bool) {
 	return Token{Start: start, End: s.pos, Kind: kind}, true
 }
 
+// anonymousEdgeAt recognizes -- and --> between parenthesized endpoints on
+// one line. They take precedence over a SQL line comment in that position.
+func (s *Scanner) anonymousEdgeAt(start int) bool {
+	left := start - 1
+	for left >= 0 && isWSByte(s.src[left]) {
+		left--
+	}
+	if left < 0 || s.src[left] != ')' {
+		return false
+	}
+	right := start + 2
+	if right < len(s.src) && s.src[right] == '>' {
+		right++
+	}
+	for right < len(s.src) && isWSByte(s.src[right]) {
+		right++
+	}
+	return right < len(s.src) && s.src[right] == '('
+}
+
 func (s *Scanner) scanString(start uint32, kind Kind) (Token, bool) {
 	quoteStart := s.pos
 	s.pos++
@@ -890,13 +912,13 @@ func (s *Scanner) scanString(start uint32, kind Kind) (Token, bool) {
 	for int(s.pos) < len(s.src) {
 		switch s.src[s.pos] {
 		case '\\':
-			if int(s.pos)+1 < len(s.src) {
+			if int(s.pos) < len(s.src)-1 {
 				s.pos += 2
 			} else {
 				s.pos++
 			}
 		case '\'':
-			if int(s.pos)+1 < len(s.src) && s.src[s.pos+1] == '\'' {
+			if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '\'' {
 				s.pos += 2
 				continue
 			}

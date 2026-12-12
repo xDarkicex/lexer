@@ -183,6 +183,47 @@ func TestSkipWS_MixedWhitespace(t *testing.T) {
 	}
 }
 
+func TestSWARFirstNonMatchAcrossByteBoundaries(t *testing.T) {
+	var src [wordBytes]byte
+	for _, b := range []byte{' ', '\t', 0, 0xff} {
+		for i := 1; i < len(src); i++ {
+			for j := range src {
+				src[j] = b
+			}
+			src[i] = b ^ 1
+			if got := FindByteNot(src[:], 0, wordBytes, b); got != uint32(i) {
+				t.Errorf("FindByteNot for %q at %d = %d", b, i, got)
+			}
+			if isWSByte(b) {
+				if got := SkipWS(src[:], 0, wordBytes); got != uint32(i) {
+					t.Errorf("SkipWS for %q at %d = %d", b, i, got)
+				}
+			}
+		}
+	}
+}
+
+func TestSWARClampsSearchEndToSliceLength(t *testing.T) {
+	backing := []byte("          xx")
+	for _, src := range [][]byte{nil, backing[:10]} {
+		want := uint32(len(src))
+		for _, start := range []uint32{0, 3, 90} {
+			const end = 100
+			for name, got := range map[string]uint32{
+				"FindByte":     FindByte(src, start, end, 'x'),
+				"FindByteNot":  FindByteNot(src, start, end, ' '),
+				"SkipWS":       SkipWS(src, start, end),
+				"FindAnyByte6": FindAnyByte6(src, start, end, [6]byte{'x'}),
+				"FindAnyByte8": FindAnyByte8(src, start, end, [8]byte{'x'}),
+			} {
+				if got != want {
+					t.Errorf("%s (len=%d, start=%d) = %d, want %d", name, len(src), start, got, want)
+				}
+			}
+		}
+	}
+}
+
 // --- Property tests ---
 
 func TestPropertyFindByte(t *testing.T) {

@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
+	"unicode"
 
 	"github.com/xDarkicex/lexer"
 )
+
+// Count both expression and SELECT frames because they can recurse into one another.
+const maxParseDepth = 1024
+
+var errParseDepth = errors.New("maximum query nesting depth exceeded")
 
 // Parser holds the state for converting tokens into an AST.
 type Parser struct {
@@ -18,12 +25,18 @@ type Parser struct {
 	next                lexer.Token
 	functionArgsScratch []NodeRef
 	arenaCursor         int
+	depth               int
+	pendingProjections  *selectProjections
 }
 
 // Parse parses a SQL/PGQ byte stream into the provided QueryDoc.
-// It resets the doc before parsing to guarantee zero allocations.
+// It resets the doc and reuses its arena capacity where possible.
+// Sources longer than 2^32-1 bytes cannot be represented by the AST offsets.
 func Parse(src []byte, doc *QueryDoc) error {
 	doc.Reset()
+	if uint64(len(src)) > math.MaxUint32 {
+		return errors.New("query exceeds the maximum source length of 2^32-1 bytes")
+	}
 	p := &Parser{
 		doc: doc,
 		src: src,
@@ -878,6 +891,7 @@ func (p *Parser) parseWithSelect() (NodeRef, error) {
 		p.advance()
 	}
 	cteStart := int32(len(p.doc.CTEs))
+	seenNames := make(map[string]struct{})
 	for {
 		if p.curr.Kind != lexer.KindIdentifier {
 			return NodeRef{}, fmt.Errorf("expected CTE name after WITH, got %v", p.curr.Kind)
@@ -886,12 +900,10 @@ func (p *Parser) parseWithSelect() (NodeRef, error) {
 		cteNameStart := p.curr.Start
 		cteNameEnd := p.curr.End
 		cteNameLower := toLower(cteName)
-		for _, existing := range p.doc.CTEs[cteStart:] {
-			existingName := string(p.src[existing.NameStart:existing.NameEnd])
-			if toLower(existingName) == cteNameLower {
-				return NodeRef{}, fmt.Errorf("duplicate CTE name %q", cteName)
-			}
+		if _, exists := seenNames[cteNameLower]; exists {
+			return NodeRef{}, fmt.Errorf("duplicate CTE name %q", cteName)
 		}
+		seenNames[cteNameLower] = struct{}{}
 		p.advance()
 		if p.curr.Kind != lexer.KindAs {
 			return NodeRef{}, fmt.Errorf("expected AS after CTE name %q, got %v", cteName, p.curr.Kind)
@@ -946,7 +958,35 @@ func (p *Parser) parseWithSelect() (NodeRef, error) {
 	return selectRef, nil
 }
 
-func (p *Parser) parseSelectStmt() (NodeRef, error) {
+// selectProjections tracks a SELECT's unpublished projections at the end of
+// the document arena. If a nested SELECT needs to append there, the parent
+// moves its pending projections aside so both statements keep contiguous ranges.
+type selectProjections struct {
+	start   int // -1 after yielding the arena to a nested SELECT
+	spilled []Projection
+}
+
+func (p *Parser) parseSelectStmt() (ref NodeRef, err error) {
+	if p.depth >= maxParseDepth {
+		return NodeRef{}, errParseDepth
+	}
+	p.depth++
+	parent := p.pendingProjections
+	if parent != nil && parent.start >= 0 {
+		parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
+		p.doc.Projections = p.doc.Projections[:parent.start]
+		parent.start = -1
+	}
+	pending := selectProjections{start: len(p.doc.Projections)}
+	p.pendingProjections = &pending
+	defer func() {
+		if err != nil && pending.start >= 0 {
+			p.doc.Projections = p.doc.Projections[:pending.start]
+		}
+		p.pendingProjections = parent
+		p.depth--
+	}()
+
 	sourceStart := p.curr.Start
 	p.advance() // consume SELECT
 
@@ -957,20 +997,14 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 	arenaID := p.arenaCursor
 	p.arenaCursor++
 	stmt := SelectStmt{
-		ID:              int32(len(p.doc.SelectStmts)),
-		SourceStart:     sourceStart,
-		Limit:           -1,
-		Offset:          -1,
-		WindowDefsStart: int32(len(p.doc.NamedWindows)),
+		ID:          int32(len(p.doc.SelectStmts)),
+		SourceStart: sourceStart,
+		Limit:       -1,
+		Offset:      -1,
 	}
 	stmt.Joins = p.doc.reusableJoinArena(arenaID)
 	stmt.GroupBy = p.doc.reusableGroupByArena(arenaID)
 	stmt.OrderTerms = p.doc.reusableOrderTermsArena(arenaID)
-	// Keep this SELECT's projection refs local while parsing. Nested SELECTs
-	// can append their own projections during parseExpr; publishing the outer
-	// slice only after the full statement is parsed keeps every SelectStmt's
-	// ProjectionsStart/Count range contiguous in the SoA arena.
-	localProjections := make([]Projection, 0, 4)
 	if p.curr.Kind == lexer.KindDistinct {
 		stmt.Distinct = true
 		p.advance()
@@ -982,7 +1016,11 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 		if err != nil {
 			return NodeRef{}, err
 		}
-		localProjections = append(localProjections, proj)
+		if pending.start >= 0 {
+			p.doc.Projections = append(p.doc.Projections, proj)
+		} else {
+			pending.spilled = append(pending.spilled, proj)
+		}
 		stmt.ProjectionsCount++
 
 		if p.curr.Kind == lexer.KindComma {
@@ -1003,7 +1041,10 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 		// Standalone MATCH without GRAPH_TABLE or FROM wrapper.
 		// Parse the match path directly; the optimizer creates an
 		// implicit graph source from the first graph-enabled collection.
-		matchRef := p.parseMatchPathNode()
+		matchRef, err := p.parseMatchPathNode()
+		if err != nil {
+			return NodeRef{}, err
+		}
 		gt := GraphTable{ID: int32(len(p.doc.GraphTables)), MatchPath: matchRef}
 		p.doc.GraphTables = append(p.doc.GraphTables, gt)
 		stmt.FromTable = NodeRef{Kind: NodeKindGraphTable, ID: gt.ID}
@@ -1071,18 +1112,20 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 	// WINDOW name AS (...) definitions are scoped to this SELECT. Definitions
 	// are resolved against OVER name references after the complete SELECT has
 	// been parsed, because SQL places WINDOW after HAVING and before ORDER BY.
+	var namedWindowIDs map[string]int32
+	stmt.WindowDefsStart = int32(len(p.doc.NamedWindows))
 	if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("window")) {
 		p.advance()
+		namedWindowIDs = make(map[string]int32)
+		var defs []NamedWindow
 		for {
 			if !isIdentifierLike(p.curr.Kind) {
 				return NodeRef{}, fmt.Errorf("expected named window name")
 			}
 			nameStart, nameEnd := p.curr.Start, p.curr.End
-			for i := stmt.WindowDefsStart; i < int32(len(p.doc.NamedWindows)); i++ {
-				old := p.doc.NamedWindows[i]
-				if bytes.EqualFold(p.src[old.NameStart:old.NameEnd], p.src[nameStart:nameEnd]) {
-					return NodeRef{}, fmt.Errorf("duplicate named window %q", string(p.src[nameStart:nameEnd]))
-				}
+			name := windowNameKey(p.src[nameStart:nameEnd])
+			if _, exists := namedWindowIDs[name]; exists {
+				return NodeRef{}, fmt.Errorf("duplicate named window %q", string(p.src[nameStart:nameEnd]))
 			}
 			p.advance()
 			if err := p.expect(lexer.KindAs); err != nil {
@@ -1092,13 +1135,21 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 			if err != nil {
 				return NodeRef{}, fmt.Errorf("named window %q: %w", string(p.src[nameStart:nameEnd]), err)
 			}
-			p.doc.NamedWindows = append(p.doc.NamedWindows, NamedWindow{ID: int32(len(p.doc.NamedWindows)), NameStart: nameStart, NameEnd: nameEnd, SpecID: spec.ID})
-			stmt.WindowDefsCount++
+			namedWindowIDs[name] = spec.ID
+			defs = append(defs, NamedWindow{NameStart: nameStart, NameEnd: nameEnd, SpecID: spec.ID})
 			if p.curr.Kind != lexer.KindComma {
 				break
 			}
 			p.advance()
 		}
+		// A window specification can itself contain a subquery. Publish the
+		// definitions together so the statement range stays local to this SELECT.
+		stmt.WindowDefsStart = int32(len(p.doc.NamedWindows))
+		stmt.WindowDefsCount = int32(len(defs))
+		for i := range defs {
+			defs[i].ID = stmt.WindowDefsStart + int32(i)
+		}
+		p.doc.NamedWindows = append(p.doc.NamedWindows, defs...)
 	}
 
 	if p.curr.Kind == lexer.KindOrder {
@@ -1250,32 +1301,40 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 	if stmt.ID < int32(len(p.doc.SelectStmts)) {
 		stmt.ID = int32(len(p.doc.SelectStmts))
 	}
-	for i := range localProjections {
-		projection := &localProjections[i]
+	projections := pending.spilled
+	if pending.start >= 0 {
+		projections = p.doc.Projections[pending.start:]
+	}
+	for _, projection := range projections {
 		if projection.Expr.Kind == NodeKindFunctionExpr && projection.Expr.ID >= 0 && int(projection.Expr.ID) < len(p.doc.FunctionExprs) {
 			fn := &p.doc.FunctionExprs[projection.Expr.ID]
 			if fn.HasWindow && fn.WindowID < 0 {
-				fn.WindowID = p.resolveNamedWindow(stmt, fn.WindowNameStart, fn.WindowNameEnd)
-				if fn.WindowID < 0 {
+				id, ok := namedWindowIDs[windowNameKey(p.src[fn.WindowNameStart:fn.WindowNameEnd])]
+				if !ok || fn.WindowNameStart == fn.WindowNameEnd {
 					return NodeRef{}, fmt.Errorf("unknown named window %q", string(p.src[fn.WindowNameStart:fn.WindowNameEnd]))
 				}
+				fn.WindowID = id
 			}
 		}
 		if projection.Expr.Kind == NodeKindAggregateExpr && projection.Expr.ID >= 0 && int(projection.Expr.ID) < len(p.doc.AggregateExprs) {
 			ae := &p.doc.AggregateExprs[projection.Expr.ID]
 			if ae.HasWindow && ae.WindowID < 0 {
-				ae.WindowID = p.resolveNamedWindow(stmt, ae.WindowNameStart, ae.WindowNameEnd)
-				if ae.WindowID < 0 {
+				id, ok := namedWindowIDs[windowNameKey(p.src[ae.WindowNameStart:ae.WindowNameEnd])]
+				if !ok || ae.WindowNameStart == ae.WindowNameEnd {
 					return NodeRef{}, fmt.Errorf("unknown named window %q", string(p.src[ae.WindowNameStart:ae.WindowNameEnd]))
 				}
+				ae.WindowID = id
 			}
 		}
 	}
-	stmt.ProjectionsStart = int32(len(p.doc.Projections))
-	for i := range localProjections {
-		localProjections[i].ID = int32(len(p.doc.Projections))
-		p.doc.Projections = append(p.doc.Projections, localProjections[i])
+	if pending.start < 0 {
+		pending.start = len(p.doc.Projections)
+		for i := range pending.spilled {
+			pending.spilled[i].ID = int32(pending.start + i)
+		}
+		p.doc.Projections = append(p.doc.Projections, pending.spilled...)
 	}
+	stmt.ProjectionsStart = int32(pending.start)
 	// Publish any backing-array growth into the reusable arena. Without this,
 	// append would grow only the statement-local slice header and the next
 	// parse would allocate again for every JOIN/GROUP BY/ORDER BY clause.
@@ -1286,20 +1345,16 @@ func (p *Parser) parseSelectStmt() (NodeRef, error) {
 	return NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}, nil
 }
 
-func (p *Parser) resolveNamedWindow(stmt SelectStmt, start, end uint32) int32 {
-	if start >= end {
-		return -1
-	}
-	for i := stmt.WindowDefsStart; i < stmt.WindowDefsStart+stmt.WindowDefsCount; i++ {
-		if i < 0 || int(i) >= len(p.doc.NamedWindows) {
-			continue
+// windowNameKey uses the smallest rune in each Unicode simple-fold cycle,
+// matching bytes.EqualFold even for quoted identifiers.
+func windowNameKey(name []byte) string {
+	return strings.Map(func(r rune) rune {
+		key := r
+		for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+			key = min(key, folded)
 		}
-		def := p.doc.NamedWindows[i]
-		if bytes.EqualFold(p.src[def.NameStart:def.NameEnd], p.src[start:end]) {
-			return def.SpecID
-		}
-	}
-	return -1
+		return key
+	}, string(name))
 }
 
 func (p *Parser) parseProjection() (Projection, error) {
@@ -1608,9 +1663,9 @@ func (p *Parser) parseComputeLeidenStmtBody() (ComputeLeidenStmt, error) {
 	}
 
 	// Parse the MATCH path using the existing parser.
-	matchRef := p.parseMatchPathNode()
-	if matchRef.Kind != NodeKindMatchPath {
-		return ComputeLeidenStmt{}, fmt.Errorf("expected a valid MATCH path")
+	matchRef, err := p.parseMatchPathNode()
+	if err != nil {
+		return ComputeLeidenStmt{}, fmt.Errorf("expected a valid MATCH path: %w", err)
 	}
 
 	stmt := ComputeLeidenStmt{
@@ -1769,13 +1824,9 @@ func toLower(s string) string {
 }
 
 // parseMatchPathNode is called from parseExpr when KindMatch appears in WHERE.
-func (p *Parser) parseMatchPathNode() NodeRef {
+func (p *Parser) parseMatchPathNode() (NodeRef, error) {
 	p.advance() // consume MATCH
-	ref, err := p.parseMatchPath()
-	if err != nil {
-		return NodeRef{}
-	}
-	return ref
+	return p.parseMatchPath()
 }
 
 func (p *Parser) parseMatchPath() (NodeRef, error) {
@@ -1901,30 +1952,8 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 					e.Predicate = predicate
 				}
 				// Quantifier inside bracket: [e*1..3] or [e:TYPE*1..3]
-				if p.curr.Kind == lexer.KindAsterisk || p.curr.Kind == lexer.KindPlus || p.curr.Kind == lexer.KindLeftBrace {
-					switch p.curr.Kind {
-					case lexer.KindLeftBrace:
-						p.advance()
-						e.QuantMin = p.parseUint16()
-						p.expect(lexer.KindComma)
-						e.QuantMax = p.parseUint16()
-						p.expect(lexer.KindRightBrace)
-					case lexer.KindPlus:
-						e.QuantMin = 1
-						e.QuantMax = QuantUnbounded
-						p.advance()
-					case lexer.KindAsterisk:
-						p.advance()
-						if p.curr.Kind == lexer.KindNumber {
-							e.QuantMin = p.parseUint16()
-							p.expect(lexer.KindDot)
-							p.expect(lexer.KindDot)
-							e.QuantMax = p.parseUint16()
-						} else {
-							e.QuantMin = 0
-							e.QuantMax = QuantUnbounded
-						}
-					}
+				if err := p.parseEdgeQuantifier(&e); err != nil {
+					return NodeRef{}, err
 				}
 				if p.curr.Kind == lexer.KindWhere {
 					p.advance() // consume edge-local WHERE
@@ -1959,33 +1988,8 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 				return NodeRef{}, errors.New("expected edge closure")
 			}
 
-			// Quantifier
-			switch p.curr.Kind {
-			case lexer.KindLeftBrace:
-				p.advance() // consume {
-				e.QuantMin = p.parseUint16()
-				p.expect(lexer.KindComma)
-				e.QuantMax = p.parseUint16()
-				p.expect(lexer.KindRightBrace)
-			case lexer.KindPlus:
-				e.QuantMin = 1
-				e.QuantMax = QuantUnbounded
-				p.advance()
-			case lexer.KindAsterisk:
-				p.advance()
-				if p.curr.Kind == lexer.KindNumber {
-					e.QuantMin = p.parseUint16()
-					if err := p.expect(lexer.KindDot); err != nil {
-						return NodeRef{}, err
-					}
-					if err := p.expect(lexer.KindDot); err != nil {
-						return NodeRef{}, err
-					}
-					e.QuantMax = p.parseUint16()
-				} else {
-					e.QuantMin = 0
-					e.QuantMax = QuantUnbounded
-				}
+			if err := p.parseEdgeQuantifier(&e); err != nil {
+				return NodeRef{}, err
 			}
 			p.doc.Edges = append(p.doc.Edges, e)
 			p.doc.Nodes = append(p.doc.Nodes, NodeRef{Kind: NodeKindEdge, ID: e.ID})
@@ -2026,22 +2030,23 @@ func (p *Parser) parseEdgePropertyBlock() (NodeRef, error) {
 // of each property comparison. Edge property blocks are intentionally kept
 // unqualified because their evaluator resolves edge fields separately.
 func (p *Parser) qualifyInlinePropertyPredicate(ref NodeRef, aliasStart, aliasEnd uint32) {
-	if ref.Kind != NodeKindBinaryExpr || ref.ID < 0 || int(ref.ID) >= len(p.doc.BinaryExprs) {
+	for ref.Kind == NodeKindBinaryExpr && ref.ID >= 0 && int(ref.ID) < len(p.doc.BinaryExprs) {
+		be := &p.doc.BinaryExprs[ref.ID]
+		if be.Operator == uint8(lexer.KindAnd) || be.Operator == uint8(lexer.KindOr) {
+			// The predicate parser builds left-associative boolean chains.
+			// Walk the chain iteratively to keep stack use independent of its length.
+			p.qualifyInlinePropertyPredicate(be.Right, aliasStart, aliasEnd)
+			ref = be.Left
+			continue
+		}
+		if be.Left.Kind == NodeKindIdentifier && be.Left.ID >= 0 && int(be.Left.ID) < len(p.doc.Identifiers) {
+			id := &p.doc.Identifiers[be.Left.ID]
+			if id.QualStart == id.QualEnd && aliasEnd > aliasStart {
+				id.QualStart = aliasStart
+				id.QualEnd = aliasEnd
+			}
+		}
 		return
-	}
-	be := &p.doc.BinaryExprs[ref.ID]
-	if be.Operator == uint8(lexer.KindAnd) || be.Operator == uint8(lexer.KindOr) {
-		p.qualifyInlinePropertyPredicate(be.Left, aliasStart, aliasEnd)
-		p.qualifyInlinePropertyPredicate(be.Right, aliasStart, aliasEnd)
-		return
-	}
-	if be.Left.Kind != NodeKindIdentifier || be.Left.ID < 0 || int(be.Left.ID) >= len(p.doc.Identifiers) {
-		return
-	}
-	id := &p.doc.Identifiers[be.Left.ID]
-	if id.QualStart == id.QualEnd && aliasEnd > aliasStart {
-		id.QualStart = aliasStart
-		id.QualEnd = aliasEnd
 	}
 }
 
@@ -2127,6 +2132,12 @@ func (p *Parser) parseEdgePropertyComparison() (NodeRef, error) {
 
 // Simple Pratt parser stub for expressions.
 func (p *Parser) parseExpr(precedence int) (NodeRef, error) {
+	if p.depth >= maxParseDepth {
+		return NodeRef{}, errParseDepth
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+
 	// NUD (Null Denotation)
 	var left NodeRef
 	switch p.curr.Kind {
@@ -2165,7 +2176,7 @@ func (p *Parser) parseExpr(precedence int) (NodeRef, error) {
 				return p.parseOrderedSetAggregate()
 			}
 			if bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("vector_avg")) {
-				return p.parseAggregate(), nil
+				return p.parseAggregate()
 			}
 			var err error
 			left, err = p.parseFunctionExpr()
@@ -2211,12 +2222,20 @@ func (p *Parser) parseExpr(precedence int) (NodeRef, error) {
 		}
 
 	case lexer.KindCount, lexer.KindSum, lexer.KindAvg, lexer.KindMin, lexer.KindMax:
-		left = p.parseAggregate()
+		var err error
+		left, err = p.parseAggregate()
+		if err != nil {
+			return NodeRef{}, err
+		}
 
 	case lexer.KindMatch:
 		// WHERE MATCH (c)-[:PURCHASED]->(p:Product)
 		// Lower to a MatchPath like JOIN MATCH uses.
-		left = p.parseMatchPathNode()
+		var err error
+		left, err = p.parseMatchPathNode()
+		if err != nil {
+			return NodeRef{}, err
+		}
 
 	case lexer.KindParam:
 		// $prompt_vec — named query parameter
@@ -2434,17 +2453,19 @@ func (p *Parser) parseExpr(precedence int) (NodeRef, error) {
 		left = NodeRef{Kind: NodeKindSubqueryExpr, ID: sq.ID}
 
 	case lexer.KindLeftParen:
+		var err error
 		// Subquery: (SELECT ...)
 		if p.next.Kind == lexer.KindSelect {
-			left = p.parseSubquery()
+			left, err = p.parseSubquery()
 		} else {
 			p.advance() // consume (
-			var err error
 			left, err = p.parseExpr(0)
-			if err != nil {
-				return NodeRef{}, err
+			if err == nil {
+				err = p.expect(lexer.KindRightParen)
 			}
-			p.expect(lexer.KindRightParen)
+		}
+		if err != nil {
+			return NodeRef{}, err
 		}
 
 	case lexer.KindNot:
@@ -2739,7 +2760,7 @@ func (p *Parser) parseOrderedSetAggregate() (NodeRef, error) {
 
 // parseAggregate parses COUNT(*), COUNT(col), SUM(col), AVG(col), MIN(col),
 // MAX(col), and the identifier-backed VECTOR_AVG(col).
-func (p *Parser) parseAggregate() NodeRef {
+func (p *Parser) parseAggregate() (NodeRef, error) {
 	funcKind := p.curr.Kind
 	funcName := p.src[p.curr.Start:p.curr.End]
 	p.advance() // consume func name
@@ -2753,61 +2774,42 @@ func (p *Parser) parseAggregate() NodeRef {
 	}
 
 	if err := p.expect(lexer.KindLeftParen); err != nil {
-		// Best-effort: return zero-value ref on error; caller's problem.
+		// Preserve the existing bare aggregate token form.
 		p.doc.AggregateExprs = append(p.doc.AggregateExprs, ae)
-		return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}
+		return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}, nil
 	}
 
 	// COUNT(*) special case
 	if funcKind == lexer.KindCount && p.curr.Kind == lexer.KindAsterisk {
 		p.advance() // consume *
-		p.expect(lexer.KindRightParen)
-		if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("over")) {
-			p.advance()
-			if p.curr.Kind == lexer.KindLeftParen {
-				window, err := p.parseWindowSpecBody()
-				if err != nil {
-					return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}
-				}
-				ae.WindowID, ae.HasWindow = window.ID, true
-			} else if isIdentifierLike(p.curr.Kind) {
-				ae.WindowNameStart, ae.WindowNameEnd = p.curr.Start, p.curr.End
-				ae.WindowID, ae.HasWindow = -1, true
-				p.advance()
-			}
-		}
-		p.doc.AggregateExprs = append(p.doc.AggregateExprs, ae)
-		return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}
-	}
-
-	// Parse every non-empty aggregate argument as an expression. Parameters,
-	// literals, casts, arithmetic, and identifiers all use the same Pratt
-	// parser; restricting this to identifiers leaves a parameter such as
-	// MIN($threshold) unconsumed and causes the root parser to report the
-	// parameter token as unexpected.
-	if p.curr.Kind != lexer.KindRightParen {
+	} else if p.curr.Kind != lexer.KindRightParen {
 		expr, err := p.parseExpr(0)
-		if err == nil {
-			ae.Expr = expr
+		if err != nil {
+			return NodeRef{}, err
 		}
+		ae.Expr = expr
 	}
 
-	p.expect(lexer.KindRightParen)
+	if err := p.expect(lexer.KindRightParen); err != nil {
+		return NodeRef{}, err
+	}
 	if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("over")) {
 		p.advance()
 		if p.curr.Kind == lexer.KindLeftParen {
 			window, err := p.parseWindowSpecBody()
-			if err == nil {
-				ae.WindowID, ae.HasWindow = window.ID, true
+			if err != nil {
+				return NodeRef{}, err
 			}
+			ae.WindowID, ae.HasWindow = window.ID, true
 		} else if isIdentifierLike(p.curr.Kind) {
 			ae.WindowNameStart, ae.WindowNameEnd = p.curr.Start, p.curr.End
 			ae.WindowID, ae.HasWindow = -1, true
 			p.advance()
 		}
 	}
+	ae.ID = int32(len(p.doc.AggregateExprs))
 	p.doc.AggregateExprs = append(p.doc.AggregateExprs, ae)
-	return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}
+	return NodeRef{Kind: NodeKindAggregateExpr, ID: ae.ID}, nil
 }
 
 func (p *Parser) parseFunctionExpr() (NodeRef, error) {
@@ -2905,7 +2907,7 @@ func (p *Parser) parseWindowSpecBody() (WindowSpec, error) {
 	if err := p.expect(lexer.KindLeftParen); err != nil {
 		return WindowSpec{}, fmt.Errorf("OVER: %w", err)
 	}
-	w := WindowSpec{ID: int32(len(p.doc.WindowSpecs))}
+	var w WindowSpec
 	if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("partition")) {
 		p.advance()
 		if err := p.expect(lexer.KindBy); err != nil {
@@ -3000,6 +3002,7 @@ func (p *Parser) parseWindowSpecBody() (WindowSpec, error) {
 	if err := p.expect(lexer.KindRightParen); err != nil {
 		return WindowSpec{}, fmt.Errorf("OVER: %w", err)
 	}
+	w.ID = int32(len(p.doc.WindowSpecs))
 	p.doc.WindowSpecs = append(p.doc.WindowSpecs, w)
 	return w, nil
 }
@@ -3106,19 +3109,70 @@ func aggregateFuncFromKind(k lexer.Kind) AggregateFunc {
 	}
 }
 
-// parseUint16 consumes the current token as a number and returns its uint16 value.
-// Returns 0 if the current token is not a number.
-func (p *Parser) parseUint16() uint16 {
+func (p *Parser) parseEdgeQuantifier(edge *Edge) error {
+	switch p.curr.Kind {
+	case lexer.KindPlus:
+		p.advance()
+		edge.QuantMin, edge.QuantMax = 1, QuantUnbounded
+	case lexer.KindAsterisk:
+		p.advance()
+		if p.curr.Kind != lexer.KindNumber {
+			edge.QuantMin, edge.QuantMax = 0, QuantUnbounded
+			return nil
+		}
+		minHops, err := p.parseUint16()
+		if err != nil {
+			return err
+		}
+		for range 2 {
+			if err := p.expect(lexer.KindDot); err != nil {
+				return fmt.Errorf("edge quantifier: %w", err)
+			}
+		}
+		maxHops, err := p.parseUint16()
+		if err != nil {
+			return err
+		}
+		edge.QuantMin, edge.QuantMax = minHops, maxHops
+	case lexer.KindLeftBrace:
+		p.advance()
+		minHops, err := p.parseUint16()
+		if err != nil {
+			return err
+		}
+		if err := p.expect(lexer.KindComma); err != nil {
+			return fmt.Errorf("edge quantifier: %w", err)
+		}
+		maxHops, err := p.parseUint16()
+		if err != nil {
+			return err
+		}
+		if err := p.expect(lexer.KindRightBrace); err != nil {
+			return fmt.Errorf("edge quantifier: %w", err)
+		}
+		edge.QuantMin, edge.QuantMax = minHops, maxHops
+	}
+	return nil
+}
+
+// parseUint16 consumes a decimal graph hop count.
+func (p *Parser) parseUint16() (uint16, error) {
 	if p.curr.Kind != lexer.KindNumber {
-		return 0
+		return 0, errors.New("expected an integer in edge quantifier")
 	}
 	tok := p.curr
-	p.advance()
-	var v uint16
-	for i := tok.Start; i < tok.End; i++ {
-		v = v*10 + uint16(p.src[i]-'0')
+	var v uint32
+	for _, digit := range p.src[tok.Start:tok.End] {
+		if digit < '0' || digit > '9' {
+			return 0, errors.New("expected an integer in edge quantifier")
+		}
+		v = v*10 + uint32(digit-'0')
+		if v > math.MaxUint16 {
+			return 0, errors.New("edge quantifier exceeds 65535")
+		}
 	}
-	return v
+	p.advance()
+	return uint16(v), nil
 }
 
 func operatorPrecedence(kind lexer.Kind) int {
@@ -3192,17 +3246,20 @@ func (p *Parser) parseInsertStmt() error {
 	if p.curr.Kind == lexer.KindLeftParen {
 		p.advance()
 		for p.curr.Kind != lexer.KindRightParen && p.curr.Kind != lexer.KindEOF {
-			if isColumnToken(p.curr.Kind) {
+			switch {
+			case isColumnToken(p.curr.Kind):
 				id := Identifier{ID: int32(len(p.doc.Identifiers)), Start: p.curr.Start, End: p.curr.End}
 				p.doc.Identifiers = append(p.doc.Identifiers, id)
 				stmt.Columns = append(stmt.Columns, NodeRef{Kind: NodeKindIdentifier, ID: id.ID})
-				p.advance()
+			case p.curr.Kind == lexer.KindComma:
+			default:
+				return fmt.Errorf("expected column name in INSERT column list at byte %d", p.curr.Start)
 			}
-			if p.curr.Kind == lexer.KindComma {
-				p.advance()
-			}
+			p.advance()
 		}
-		p.expect(lexer.KindRightParen)
+		if err := p.expect(lexer.KindRightParen); err != nil {
+			return fmt.Errorf("INSERT column list: %w", err)
+		}
 	}
 
 	if p.curr.Kind == lexer.KindSelect {
@@ -3750,21 +3807,22 @@ func (p *Parser) parseReturning(columns *[]NodeRef, star *bool) error {
 }
 
 // parseSubquery parses a parenthesized SELECT subquery: (SELECT ...)
-func (p *Parser) parseSubquery() NodeRef {
+func (p *Parser) parseSubquery() (NodeRef, error) {
 	p.advance() // consume (
 	stmtRef, err := p.parseSelectStmt()
 	if err != nil {
-		// Best-effort: return a zero-value ref
-		return NodeRef{}
+		return NodeRef{}, fmt.Errorf("subquery: %w", err)
 	}
-	p.expect(lexer.KindRightParen)
+	if err := p.expect(lexer.KindRightParen); err != nil {
+		return NodeRef{}, fmt.Errorf("subquery: %w", err)
+	}
 
 	sq := SubqueryExpr{
 		ID:   int32(len(p.doc.SubqueryExprs)),
 		Stmt: stmtRef,
 	}
 	p.doc.SubqueryExprs = append(p.doc.SubqueryExprs, sq)
-	return NodeRef{Kind: NodeKindSubqueryExpr, ID: sq.ID}
+	return NodeRef{Kind: NodeKindSubqueryExpr, ID: sq.ID}, nil
 }
 
 // parseCreateTableStmt parses CREATE TABLE name (col1 type1, col2 type2, ...)

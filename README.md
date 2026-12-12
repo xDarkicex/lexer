@@ -41,7 +41,7 @@ xored        := w ^ replicatedB
 mask         := (xored - 0x0101010101010101) & ^xored & 0x8080808080808080
 ```
 
-`mask` has the high bit set in every byte equal to `b`. `bits.TrailingZeros64(mask)>>3` yields the byte index in O(1). These primitives have no allocations, no per-byte branches, and handle arbitrary alignment via head/tail scalar loops.
+When `mask` is nonzero, `bits.TrailingZeros64(mask)>>3` yields the index of the first match. `FindByteNot` and `SkipWS` use exact per-byte masks before inverting them. Little-endian word loads support any alignment, and a scalar loop scans any remaining bytes.
 
 **Benchmark results** (64 KiB input):
 
@@ -71,6 +71,10 @@ for {
 }
 ```
 
+The scanner references the source until it is reset or becomes unreachable. The scanner emits `KindError` for sources longer than 2³²−1 bytes, and `parser.Parse` returns an error. The parser also limits combined SELECT and expression nesting to 1,024 frames.
+
+On the same line between parenthesized endpoints, `--` and `-->` are anonymous Cypher edges, with optional spaces or tabs on either side. Elsewhere `--` starts a SQL line comment.
+
 ### Token
 
 ```go
@@ -97,7 +101,7 @@ For batch/tokenized use cases, collect tokens into a `TokenStream` for optimal c
 
 ### SWAR Primitives
 
-The byte-scanning functions in `swar.go` are exported and usable independently:
+The byte-scanning functions in `swar.go` cap the supplied end offset at the source length. Their `uint32` offsets can address the first 2³²−1 bytes of an input.
 
 ```go
 pos := lexer.FindByte(src, 0, uint32(len(src)), '\n')

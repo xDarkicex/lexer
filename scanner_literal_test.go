@@ -89,6 +89,50 @@ func TestScannerPatternPipe(t *testing.T) {
 	}
 }
 
+func TestScannerAnonymousEdgeAndLineComment(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want []Token
+	}{
+		{"(a)-->(b)", []Token{{3, 4, KindDash}, {4, 6, KindArrowRight}}},
+		{"(a)--(b)", []Token{{3, 4, KindDash}, {4, 5, KindDash}}},
+		{"(a)--> comment", []Token{{3, 14, KindWhitespace}}},
+		{"(a)--comment", []Token{{3, 12, KindWhitespace}}},
+	} {
+		s := New([]byte(tc.src))
+		for range 3 {
+			s.Next()
+		}
+		for _, want := range tc.want {
+			if got, ok := s.Next(); !ok || got != want {
+				t.Fatalf("%q: got %v, want %v", tc.src, got, want)
+			}
+		}
+	}
+}
+
+func TestScannerLessThanHashPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want []Token
+	}{
+		{"<#", []Token{{0, 1, KindLessThan}, {1, 2, KindError}}},
+		{"<#x", []Token{{0, 1, KindLessThan}, {1, 2, KindError}}},
+		{"<#-", []Token{{0, 1, KindLessThan}, {1, 3, KindJSONDelete}}},
+		{"<#>", []Token{{0, 3, KindIPDist}}},
+	} {
+		s := New([]byte(tc.src))
+		for _, want := range tc.want {
+			if got, ok := s.Next(); !ok || got != want {
+				t.Fatalf("%q: got %v, want %v", tc.src, got, want)
+			}
+		}
+		if got, ok := s.Next(); ok {
+			t.Fatalf("%q: unexpected trailing token %v", tc.src, got)
+		}
+	}
+}
+
 func TestScannerUnterminatedBlockCommentIsError(t *testing.T) {
 	s := New([]byte("/* unterminated"))
 	tok, ok := s.Next()

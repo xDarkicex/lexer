@@ -59,7 +59,7 @@ type NodeRef struct {
 }
 
 // QueryDoc holds the entire AST in contiguous memory slices (Structure of Arrays).
-// The parser populates this doc with zero allocations per node by using preallocated slices.
+// Nodes share backing slices, which can grow as the parser adds entries.
 type QueryDoc struct {
 	// Explain marks a top-level EXPLAIN wrapper around the underlying query.
 	// ExplainQueryStart/End retain the inner SQL span so execution can reuse
@@ -987,7 +987,7 @@ type AlterTableStmt struct {
 }
 
 // Reset clears the slices to zero length while retaining capacity.
-// This allows the QueryDoc to be reused across queries with zero allocations.
+// This allows the parser to reuse backing storage across queries.
 func (d *QueryDoc) Reset() {
 	d.Explain = false
 	d.ExplainAnalyze = false
