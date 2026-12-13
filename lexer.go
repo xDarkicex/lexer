@@ -17,10 +17,7 @@
 
 package lexer
 
-import (
-	"encoding/binary"
-	"math"
-)
+import "math"
 
 // Kind enumerates token types emitted by the lexer.
 type Kind uint8
@@ -248,9 +245,11 @@ func (ts *TokenStream) Reset() {
 
 // Scanner holds lexer state.
 type Scanner struct {
-	src    []byte
-	pos    uint32
-	failed bool
+	src           []byte
+	pos           uint32
+	failed        bool
+	patternDepth  int // 0 outside a pattern, 1 between vertices, -1 before shortestPath's wrapper
+	patternVertex bool
 }
 
 // New returns a Scanner that references src without copying it. The scanner
@@ -264,9 +263,7 @@ func New(src []byte) *Scanner {
 // equivalent to constructing a fresh Scanner with New, while allowing hot
 // parsers to keep the scanner inline in their state.
 func (s *Scanner) Reset(src []byte) {
-	s.src = src
-	s.pos = 0
-	s.failed = false
+	*s = Scanner{src: src}
 }
 
 // Next advances and returns the next token. It returns KindEOF and false
@@ -288,46 +285,69 @@ func (s *Scanner) Next() (Token, bool) {
 
 	// 0. SQL comments — treated as whitespace so the parser skips them.
 	//    Handles both line comments (-- ...) and block comments (/* ... */).
-	if c == '-' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '-' && !s.anonymousEdgeAt(int(start)) {
-		// Line comment: skip to end of line
-		s.pos += 2
-		for int(s.pos) < len(s.src) && s.src[s.pos] != '\n' {
-			s.pos++
+	if c == '-' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '-' &&
+		!(s.patternVertex && startsAnonymousEdgeTarget(s.src[s.pos+2:])) {
+		// A line comment after a complete vertex ends edge recognition.
+		// Block comments and line comments inside a vertex preserve it.
+		if s.patternVertex {
+			s.patternDepth = 0
+			s.patternVertex = false
 		}
+		s.pos = findScannerByte(s.src, s.pos+2, uint32(len(s.src)), '\n')
 		return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
 	}
 	if c == '/' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '*' {
-		// Block comment: skip to closing */
-		s.pos += 2
-		closed := false
-		for int(s.pos) < len(s.src)-1 {
-			if s.src[s.pos] == '*' && s.src[s.pos+1] == '/' {
-				s.pos += 2
-				closed = true
-				break
+		src := s.src
+		pos := start + 2
+		limit := uint32(len(src) - 1)
+		runStart := pos
+		for pos < limit {
+			if src[pos] == '*' {
+				if src[pos+1] == '/' {
+					s.pos = pos + 2
+					return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
+				}
+				pos++
+				runStart = pos
+				continue
 			}
-			s.pos++
+			pos++
+			if pos-runStart == scannerScalarRun && limit-pos >= wordBytes {
+				pos = FindByte(src, pos, limit, '*')
+			}
 		}
-		if !closed {
-			s.failed = true
-			return Token{Start: start, End: s.pos, Kind: KindError}, true
+		s.pos = pos
+		s.failed = true
+		return Token{Start: start, End: s.pos, Kind: KindError}, true
+	}
+
+	// Keep single separators scalar and use SkipWS for longer horizontal runs.
+	if isWSByte(c) || c == '\n' || c == '\r' {
+		end := uint32(len(s.src))
+		s.pos++
+		for s.pos < end {
+			b := s.src[s.pos]
+			switch {
+			case b == '\n' || b == '\r':
+				s.pos++
+			case isWSByte(b):
+				if end-s.pos >= wordBytes && isWSByte(s.src[s.pos+1]) {
+					s.pos = SkipWS(s.src, s.pos, end)
+				} else {
+					s.pos++
+				}
+			default:
+				return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
+			}
 		}
 		return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
 	}
-
-	// 1. Whitespace SWAR acceleration
-	if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-		s.pos++
-		// Use SkipWS to jump ahead rapidly
-		for int(s.pos) < len(s.src) {
-			b := s.src[s.pos]
-			if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-				s.pos++
-			} else {
-				break
-			}
+	if s.patternVertex {
+		s.patternVertex = false
+		continuesEdge := c == '-' || c == '<' && int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '-'
+		if !continuesEdge && !(c == ',' && startsPatternListItem(s.src[s.pos+1:])) {
+			s.patternDepth = 0
 		}
-		return Token{Start: start, End: s.pos, Kind: KindWhitespace}, true
 	}
 
 	// 2. Symbols
@@ -336,21 +356,46 @@ func (s *Scanner) Next() (Token, bool) {
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindComma}, true
 	case '(':
+		if s.patternDepth != 0 {
+			if s.patternDepth < 0 {
+				s.patternDepth = 1 // shortestPath's enclosing parenthesis
+			} else {
+				s.patternDepth++
+			}
+		}
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindLeftParen}, true
 	case ')':
+		if s.patternDepth > 0 {
+			s.patternDepth--
+			s.patternVertex = s.patternDepth == 1
+		}
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindRightParen}, true
 	case '[':
 		s.pos++
+		if s.patternDepth > 0 {
+			s.patternDepth++
+		} else if startsPatternVertex(s.src[s.pos:]) {
+			s.patternDepth = 1 // pattern comprehension
+		}
 		return Token{Start: start, End: s.pos, Kind: KindLeftBracket}, true
 	case ']':
+		if s.patternDepth > 0 {
+			s.patternDepth--
+		}
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindRightBracket}, true
 	case '{':
+		if s.patternDepth > 0 {
+			s.patternDepth++
+		}
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindLeftBrace}, true
 	case '}':
+		if s.patternDepth > 0 {
+			s.patternDepth--
+		}
 		s.pos++
 		return Token{Start: start, End: s.pos, Kind: KindRightBrace}, true
 	case '+':
@@ -460,28 +505,26 @@ func (s *Scanner) Next() (Token, bool) {
 		// consume the identifier bytes without a second representation.
 		s.pos++
 		innerStart := s.pos
-		closed := false
-		for int(s.pos) < len(s.src) {
-			if s.src[s.pos] == '"' {
-				if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '"' {
-					s.pos += 2
-					continue
-				}
-				innerEnd := s.pos
-				s.pos++
-				closed = true
-				if innerEnd == innerStart {
-					s.failed = true
-					return Token{Start: innerStart, End: innerEnd, Kind: KindError}, true
-				}
-				return Token{Start: innerStart, End: innerEnd, Kind: KindIdentifier}, true
+		end := uint32(len(s.src))
+		for s.pos < end {
+			s.pos = findScannerByte(s.src, s.pos, end, '"')
+			if s.pos == end {
+				break
 			}
+			innerEnd := s.pos
 			s.pos++
+			if s.pos < end && s.src[s.pos] == '"' {
+				s.pos++
+				continue
+			}
+			if innerEnd == innerStart {
+				s.failed = true
+				return Token{Start: innerStart, End: innerEnd, Kind: KindError}, true
+			}
+			return Token{Start: innerStart, End: innerEnd, Kind: KindIdentifier}, true
 		}
-		if !closed {
-			s.failed = true
-			return Token{Start: start, End: s.pos, Kind: KindError}, true
-		}
+		s.failed = true
+		return Token{Start: start, End: s.pos, Kind: KindError}, true
 
 	case ':':
 		s.pos++
@@ -666,6 +709,9 @@ func (s *Scanner) Next() (Token, bool) {
 				kind = KindNot
 			} else if caseInsensitiveMatch(s.src[start:start+3], "set") {
 				kind = KindSet
+				if s.patternDepth == 1 {
+					s.patternDepth = 0 // ON MATCH SET starts assignments, not a path.
+				}
 			} else if caseInsensitiveMatch(s.src[start:start+3], "sum") {
 				kind = KindSum
 			} else if caseInsensitiveMatch(s.src[start:start+3], "avg") {
@@ -722,6 +768,9 @@ func (s *Scanner) Next() (Token, bool) {
 				kind = KindLimit
 			} else if caseInsensitiveMatch(s.src[start:start+5], "match") {
 				kind = KindMatch
+				if s.patternDepth <= 1 {
+					s.patternDepth = 1
+				}
 			} else if caseInsensitiveMatch(s.src[start:start+5], "count") {
 				kind = KindCount
 			} else if caseInsensitiveMatch(s.src[start:start+5], "ilike") {
@@ -758,6 +807,9 @@ func (s *Scanner) Next() (Token, bool) {
 				kind = KindReset
 			} else if caseInsensitiveMatch(s.src[start:start+5], "merge") {
 				kind = KindMerge
+				if s.patternDepth <= 1 {
+					s.patternDepth = 1
+				}
 			}
 		case 6:
 			if caseInsensitiveMatch(s.src[start:start+6], "select") {
@@ -866,6 +918,9 @@ func (s *Scanner) Next() (Token, bool) {
 		case 12:
 			if caseInsensitiveMatch(s.src[start:start+12], "shortestpath") {
 				kind = KindShortestPath
+				if s.patternDepth <= 1 {
+					s.patternDepth = -1
+				}
 			}
 		case 15:
 			if caseInsensitiveMatch(s.src[start:start+15], "vector_distance") {
@@ -885,57 +940,114 @@ func (s *Scanner) Next() (Token, bool) {
 	return Token{Start: start, End: s.pos, Kind: kind}, true
 }
 
-// anonymousEdgeAt recognizes -- and --> between parenthesized endpoints on
-// one line. They take precedence over a SQL line comment in that position.
-func (s *Scanner) anonymousEdgeAt(start int) bool {
-	left := start - 1
-	for left >= 0 && isWSByte(s.src[left]) {
-		left--
+// startsAnonymousEdgeTarget disambiguates -- and --> after a graph vertex.
+func startsAnonymousEdgeTarget(src []byte) bool {
+	if len(src) > 0 && src[0] == '>' {
+		src = src[1:]
 	}
-	if left < 0 || s.src[left] != ')' {
+	return startsPatternVertex(src)
+}
+
+func startsPatternVertex(src []byte) bool {
+	src = afterPatternSpace(src)
+	return len(src) > 0 && src[0] == '('
+}
+
+func afterPatternSpace(src []byte) []byte {
+	for i, b := range src {
+		if !isWSByte(b) && b != '\r' && b != '\n' {
+			return src[i:]
+		}
+	}
+	return src[len(src):]
+}
+
+// A comma can continue a graph pattern list with a vertex or a path alias.
+func startsPatternListItem(src []byte) bool {
+	src = afterPatternSpace(src)
+	if len(src) == 0 || src[0] == '(' {
+		return len(src) != 0
+	}
+	if src[0] == '"' {
+		for i := 1; i < len(src); i++ {
+			if src[i] != '"' {
+				continue
+			}
+			if i+1 < len(src) && src[i+1] == '"' {
+				i++
+				continue
+			}
+			return i > 1 && startsPatternAliasValue(src[i+1:])
+		}
 		return false
 	}
-	right := start + 2
-	if right < len(s.src) && s.src[right] == '>' {
-		right++
+	for i, b := range src {
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9') {
+			continue
+		}
+		return i > 0 && startsPatternAliasValue(src[i:])
 	}
-	for right < len(s.src) && isWSByte(s.src[right]) {
-		right++
+	return false
+}
+
+func startsPatternAliasValue(src []byte) bool {
+	src = afterPatternSpace(src)
+	return len(src) > 0 && src[0] == '=' && startsPatternVertex(src[1:])
+}
+
+const scannerScalarRun = 16
+
+// Short token segments stay scalar even when the rest of the query is large.
+func findScannerByte(src []byte, start, end uint32, b byte) uint32 {
+	limit := end
+	if end-start >= scannerScalarRun+wordBytes {
+		limit = start + scannerScalarRun
 	}
-	return right < len(s.src) && s.src[right] == '('
+	for start < limit {
+		if src[start] == b {
+			return start
+		}
+		start++
+	}
+	if start < end {
+		return FindByte(src, start, end, b)
+	}
+	return end
 }
 
 func (s *Scanner) scanString(start uint32, kind Kind) (Token, bool) {
+	src := s.src
 	quoteStart := s.pos
-	s.pos++
-	closed := false
-	for int(s.pos) < len(s.src) {
-		switch s.src[s.pos] {
+	pos := quoteStart + 1
+	runStart := pos
+	end := uint32(len(src))
+	for pos < end {
+		switch src[pos] {
 		case '\\':
-			if int(s.pos) < len(s.src)-1 {
-				s.pos += 2
-			} else {
-				s.pos++
+			pos++
+			if pos < end {
+				pos++
 			}
+			runStart = pos
 		case '\'':
-			if int(s.pos) < len(s.src)-1 && s.src[s.pos+1] == '\'' {
-				s.pos += 2
+			pos++
+			if pos < end && src[pos] == '\'' {
+				pos++
+				runStart = pos
 				continue
 			}
-			s.pos++
-			closed = true
+			s.pos = pos
+			return Token{Start: quoteStart, End: pos, Kind: kind}, true
 		default:
-			s.pos++
-		}
-		if closed {
-			break
+			pos++
+			if pos-runStart == scannerScalarRun && end-pos >= wordBytes {
+				pos = findStringSpecial(src, pos, end)
+			}
 		}
 	}
-	if !closed {
-		s.failed = true
-		return Token{Start: start, End: s.pos, Kind: KindError}, true
-	}
-	return Token{Start: quoteStart, End: s.pos, Kind: kind}, true
+	s.pos = pos
+	s.failed = true
+	return Token{Start: start, End: pos, Kind: KindError}, true
 }
 
 // ScanInto materializes tokens into caller-owned SoA slices. It never grows
@@ -967,44 +1079,12 @@ func (s *Scanner) ScanInto(dst *TokenStream) (int, bool) {
 	}
 }
 
-// caseInsensitiveMatch is a SWAR-accelerated 8-byte masking match for SQL keywords.
-// For short keywords <= 8 bytes, it processes them in a single uint64 comparison.
-// Note: target MUST be lowercase string of exact length as src
+// caseInsensitiveMatch compares an identifier with a lowercase ASCII keyword.
 func caseInsensitiveMatch(src []byte, target string) bool {
-	l := len(src)
-	if l != len(target) {
+	if len(src) != len(target) {
 		return false
 	}
-
-	// SWAR fast path for <= 8 bytes
-	if l <= 8 {
-		var buf [8]byte
-		copy(buf[:], src)
-		// 0x20 OR mask forces ASCII lowercase
-		// We only mask the bytes that are actually part of the string
-		mask := uint64(0)
-		for i := 0; i < l; i++ {
-			mask |= uint64(0x20) << (i * 8)
-		}
-
-		v := binary.LittleEndian.Uint64(buf[:])
-		v |= mask
-
-		var tbuf [8]byte
-		copy(tbuf[:], target)
-		tv := binary.LittleEndian.Uint64(tbuf[:])
-
-		// Zero out the padded bytes beyond length l
-		shift := (8 - l) * 8
-		v = (v << shift) >> shift
-		tv = (tv << shift) >> shift
-
-		return v == tv
-	}
-
-	// Fallback for > 8 bytes (VectorDistance, GraphTable, Similarity)
-	for i := 0; i < l; i++ {
-		c := src[i]
+	for i, c := range src {
 		if c >= 'A' && c <= 'Z' {
 			c |= 0x20 // lowercase
 		}

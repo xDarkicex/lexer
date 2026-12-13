@@ -136,12 +136,134 @@ func TestParseAnonymousCypherEdges(t *testing.T) {
 	for _, tc := range []struct {
 		edge      string
 		direction int8
-	}{{"-->", 1}, {" -- ", 0}, {"<--", -1}} {
+	}{{"-->", 1}, {" -- ", 0}, {"<--", -1}, {" /* gap */\n --> ", 1}} {
 		if err := Parse([]byte("MATCH (a)"+tc.edge+"(b) RETURN a"), &doc); err != nil {
 			t.Fatalf("%q: %v", tc.edge, err)
 		}
 		if len(doc.Vertexes) != 2 || len(doc.Edges) != 1 || doc.Edges[0].Direction != tc.direction {
 			t.Errorf("%q: got %d vertices and edges %#v", tc.edge, len(doc.Vertexes), doc.Edges)
+		}
+	}
+}
+
+func TestParseMatchLineCommentEndsPattern(t *testing.T) {
+	var doc QueryDoc
+	err := Parse([]byte("MATCH (a) -- note\n-- (b) RETURN a"), &doc)
+	if err == nil || !strings.Contains(err.Error(), "MATCH requires RETURN") {
+		t.Fatalf("got %v, want missing RETURN error", err)
+	}
+}
+
+func TestParseCommaSeparatedMatchPaths(t *testing.T) {
+	var doc QueryDoc
+	for _, tc := range []struct {
+		query    string
+		aliases  []string
+		shortest bool
+		ends     []int
+	}{
+		{"MATCH (a), (b)-->(c) RETURN c", []string{"", ""}, false, []int{2}},
+		{`MATCH first = (a), "second path" = (b)-->(c) WHERE a.id = c.id RETURN c`, []string{"first", "second path"}, false, []int{2}},
+		{"MATCH (a), p = shortestPath((b)-->(c)) RETURN p", []string{"", "p"}, true, []int{2}},
+		{"MATCH (a) MATCH p = (b)-->(c) RETURN c", []string{"", "p"}, false, []int{1, 2}},
+	} {
+		src := []byte(tc.query)
+		if err := Parse(src, &doc); err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		if len(doc.MatchPatterns) != 1 || doc.SelectStmts[0].FromTable != (NodeRef{Kind: NodeKindMatchPattern}) {
+			t.Fatalf("%q: unexpected source or patterns: %+v %+v", src, doc.SelectStmts[0].FromTable, doc.MatchPatterns)
+		}
+		pattern := doc.MatchPatterns[0]
+		if !doc.HasMultiPathMatchSource() || !slices.Equal(pattern.ClauseEnds, tc.ends) {
+			t.Fatalf("%q: got clause ends %v, want %v", src, pattern.ClauseEnds, tc.ends)
+		}
+		paths := pattern.Paths
+		if len(paths) != len(tc.aliases) || len(doc.Edges) != 1 || doc.Edges[0].Direction != 1 {
+			t.Fatalf("%q: unexpected paths or edges: %+v %+v", src, paths, doc.Edges)
+		}
+		for i, ref := range paths {
+			if ref != (NodeRef{Kind: NodeKindMatchPath, ID: int32(i)}) {
+				t.Fatalf("%q: unexpected path ref %+v", src, ref)
+			}
+			path := doc.MatchPaths[ref.ID]
+			if got := string(src[path.PathAlias:path.PathAliasEnd]); got != tc.aliases[i] || path.Shortest != (i == 1 && tc.shortest) {
+				t.Fatalf("%q: path %d alias=%q shortest=%v", src, i, got, path.Shortest)
+			}
+			wantNodes := int32(1 + 2*i)
+			if path.PathNodesCount != wantNodes {
+				t.Fatalf("%q: path %d node count=%d, want %d", src, i, path.PathNodesCount, wantNodes)
+			}
+		}
+	}
+	if err := Parse([]byte("MATCH (a) RETURN a"), &doc); err != nil || doc.HasMultiPathMatchSource() || doc.SelectStmts[0].FromTable.Kind != NodeKindGraphTable {
+		t.Fatalf("single path after reset: %v", err)
+	}
+}
+
+func TestParseMalformedMatchPatternList(t *testing.T) {
+	var doc QueryDoc
+	for _, query := range []string{
+		"MATCH (a), RETURN a",
+		"MATCH (a), p = RETURN a",
+		"MATCH (a), (b)-[r]-> RETURN a",
+		"MATCH (a), (b) DELETE a",
+	} {
+		if err := Parse([]byte(query), &doc); err == nil {
+			t.Errorf("accepted invalid query %q", query)
+		}
+	}
+}
+
+func TestParseMatchPatternListBeforeMerge(t *testing.T) {
+	var doc QueryDoc
+	if err := Parse([]byte("MATCH (a), (b) MERGE (a)-[:LINK]->(b)"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.MergeStmts) != 1 {
+		t.Fatalf("got %d MERGE nodes, want 1", len(doc.MergeStmts))
+	}
+	want := []NodeRef{{Kind: NodeKindMatchPath, ID: 0}, {Kind: NodeKindMatchPath, ID: 1}}
+	if match := doc.MergeStmts[0]; !slices.Equal(match.PrefixMatchPaths, want) || match.MatchPath != (NodeRef{Kind: NodeKindMatchPath, ID: 2}) {
+		t.Fatalf("unexpected MERGE paths: %+v", match)
+	}
+}
+
+func TestParseConsecutiveMatchPatternLists(t *testing.T) {
+	const pattern = "MATCH (a), (b) MATCH p = (c), (d)"
+	want := []NodeRef{
+		{Kind: NodeKindMatchPath, ID: 0},
+		{Kind: NodeKindMatchPath, ID: 1},
+		{Kind: NodeKindMatchPath, ID: 2},
+		{Kind: NodeKindMatchPath, ID: 3},
+	}
+	var doc QueryDoc
+	if err := Parse([]byte(pattern+" RETURN d"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.MatchPatterns[0]; !slices.Equal(got.Paths, want) || !slices.Equal(got.ClauseEnds, []int{2, 4}) {
+		t.Fatalf("unexpected MATCH pattern: %+v", got)
+	}
+	if err := Parse([]byte(pattern+" MERGE (a)-[:LINK]->(d)"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.MergeStmts[0]; !slices.Equal(got.PrefixMatchPaths, want) || got.MatchPath != (NodeRef{Kind: NodeKindMatchPath, ID: 4}) {
+		t.Fatalf("unexpected MERGE paths: %+v", got)
+	}
+}
+
+func TestParseAnonymousEdgesInGraphExpressions(t *testing.T) {
+	var doc QueryDoc
+	for _, query := range []string{
+		"SELECT a FROM GRAPH_TABLE(g MATCH (a)-->(b))",
+		"SELECT shortestPath((a)-->(b))",
+		"SELECT [(a)-->(b) | b]",
+	} {
+		if err := Parse([]byte(query), &doc); err != nil {
+			t.Fatalf("%q: %v", query, err)
+		}
+		if len(doc.Edges) != 1 || doc.Edges[0].Direction != 1 {
+			t.Fatalf("%q: unexpected edges %#v", query, doc.Edges)
 		}
 	}
 }

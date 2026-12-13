@@ -23,17 +23,17 @@ LIMIT 100
 
 ## Performance
 
-### SWAR (SIMD Within A Register)
+### Keyword matching and byte scanning
 
-Two independent SWAR layers work in concert:
+**1. Keyword matching — `caseInsensitiveMatch`**
 
-**1. Keyword matching — `caseInsensitiveMatch`** (`lexer.go:346`)
-
-For keywords ≤ 8 bytes (the common case), the lexer copies 8 bytes into a `uint64`, ORs with a lowercase mask (`0x20` per byte), and performs a single comparison. Case-insensitive keyword resolution becomes one branchless CPU instruction.
+The scanner compares the source bytes directly against lowercase ASCII keywords, without copying either operand.
 
 **2. Byte scanning — `swar.go`**
 
-`FindByte`, `SkipWS`, `FindAnyByte6`, `FindAnyByte8` each process 8 bytes per loop iteration via bitwise tricks:
+Long comment and quoted-identifier runs use `FindByte`. String literals use a two-byte search for quotes and escapes, and horizontal whitespace uses `SkipWS`. The scanner starts with scalar reads so short tokens avoid the word-loop setup.
+
+The word loops process 8 bytes per iteration:
 
 ```go
 replicatedB := uint64(b) * 0x0101010101010101
@@ -41,7 +41,7 @@ xored        := w ^ replicatedB
 mask         := (xored - 0x0101010101010101) & ^xored & 0x8080808080808080
 ```
 
-When `mask` is nonzero, `bits.TrailingZeros64(mask)>>3` yields the index of the first match. `FindByteNot` and `SkipWS` use exact per-byte masks before inverting them. Little-endian word loads support any alignment, and a scalar loop scans any remaining bytes.
+When `mask` is nonzero, `bits.TrailingZeros64(mask)>>3` yields the index of the first match. `FindByteNot` and `SkipWS` use aligned word loads and make matching bytes zero before locating the first differing byte. Scalar loops handle the unaligned prefix and the final partial word.
 
 **Benchmark results** (64 KiB input):
 
@@ -73,7 +73,11 @@ for {
 
 The scanner references the source until it is reset or becomes unreachable. The scanner emits `KindError` for sources longer than 2³²−1 bytes, and `parser.Parse` returns an error. The parser also limits combined SELECT and expression nesting to 1,024 frames.
 
-On the same line between parenthesized endpoints, `--` and `-->` are anonymous Cypher edges, with optional spaces or tabs on either side. Elsewhere `--` starts a SQL line comment.
+In graph patterns, `--` and `-->` between parenthesized vertices are anonymous Cypher edges. In SQL expressions, `--` starts a line comment, including when the comment text begins with `(`.
+
+After a complete graph vertex, a `--` token recognized as a line comment ends edge recognition, even across a newline. A block comment preserves the graph pattern, as in `MATCH (a) /* note */ --> (b) RETURN b`. In graph context, `MATCH (a) -- (b) RETURN b` denotes an undirected edge.
+
+A native `MATCH` can supply comma-separated paths, including named paths such as `MATCH (a), p = (b)-->(c) RETURN c`. Consecutive leading `MATCH` clauses can also supply paths. The parser represents those sources as `NodeKindMatchPattern`, with ordered path references and clause boundaries in `QueryDoc.MatchPatterns`.
 
 ### Token
 
@@ -105,9 +109,10 @@ The byte-scanning functions in `swar.go` cap the supplied end offset at the sour
 
 ```go
 pos := lexer.FindByte(src, 0, uint32(len(src)), '\n')
-pos := lexer.SkipWS(src, pos, uint32(len(src)))
-pos := lexer.FindAnyByte6(src, start, end, [6]byte{',', '(', ')', '[', ']', '*'})
-pos := lexer.FindAnyByte8(src, start, end, [8]byte{'"', '\'', '(', ')', '[', ']', '{', '}'})
+pos = lexer.FindByteNot(src, 0, uint32(len(src)), ' ')
+pos = lexer.SkipWS(src, pos, uint32(len(src)))
+pos = lexer.FindAnyByte6(src, start, end, [6]byte{',', '(', ')', '[', ']', '*'})
+pos = lexer.FindAnyByte8(src, start, end, [8]byte{'"', '\'', '(', ')', '[', ']', '{', '}'})
 ```
 
 ---

@@ -239,74 +239,57 @@ func (p *Parser) parseSelectOrWith() (NodeRef, error) {
 	return p.parseSelectStmt()
 }
 
-// parseCypherMatchStmt lowers the native Cypher surface into the existing
-// SelectStmt/GraphTable representation. The graph executor therefore remains
-// shared with SQL JOIN MATCH and GRAPH_TABLE rather than creating a second
-// traversal implementation.
+// parseCypherMatchStmt keeps a single path in a GraphTable and represents
+// multiple paths as a MatchPattern source with clause boundaries.
 func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	sourceStart := p.curr.Start
 	p.advance() // MATCH
 
-	var matchRef NodeRef
-	var pathAliasStart, pathAliasEnd uint32
-	if p.curr.Kind == lexer.KindIdentifier && p.next.Kind == lexer.KindEquals {
-		pathAliasStart, pathAliasEnd = p.curr.Start, p.curr.End
-		p.advance() // =
-		p.advance() // pattern or shortestPath
+	matchRef, err := p.parseCypherPath()
+	if err != nil {
+		return NodeRef{}, err
 	}
-	if p.curr.Kind == lexer.KindShortestPath {
-		p.advance()
-		if err := p.expect(lexer.KindLeftParen); err != nil {
-			return NodeRef{}, fmt.Errorf("shortestPath: %w", err)
+	var paths []NodeRef
+	var clauseEnds []int
+	if p.curr.Kind == lexer.KindComma || p.curr.Kind == lexer.KindMatch {
+		paths = append(paths, matchRef)
+		for {
+			for p.curr.Kind == lexer.KindComma {
+				p.advance()
+				path, err := p.parseCypherPath()
+				if err != nil {
+					return NodeRef{}, fmt.Errorf("MATCH pattern after comma: %w", err)
+				}
+				paths = append(paths, path)
+			}
+			clauseEnds = append(clauseEnds, len(paths))
+			if p.curr.Kind != lexer.KindMatch {
+				break
+			}
+			p.advance()
+			path, err := p.parseCypherPath()
+			if err != nil {
+				return NodeRef{}, fmt.Errorf("consecutive MATCH clause: %w", err)
+			}
+			paths = append(paths, path)
 		}
-		var err error
-		matchRef, err = p.parseMatchPath()
-		if err != nil {
-			return NodeRef{}, err
-		}
-		if err := p.expect(lexer.KindRightParen); err != nil {
-			return NodeRef{}, fmt.Errorf("shortestPath: %w", err)
-		}
-		p.doc.MatchPaths[matchRef.ID].Shortest = true
-	} else {
-		var err error
-		matchRef, err = p.parseMatchPath()
-		if err != nil {
-			return NodeRef{}, err
-		}
-		if matchRef.Kind != NodeKindMatchPath {
-			return NodeRef{}, fmt.Errorf("invalid MATCH pattern")
-		}
-	}
-	if pathAliasEnd > pathAliasStart {
-		p.doc.MatchPaths[matchRef.ID].PathAlias = pathAliasStart
-		p.doc.MatchPaths[matchRef.ID].PathAliasEnd = pathAliasEnd
 	}
 
 	// Graphiti's Kuzu edge-save form binds existing endpoints with separate
 	// MATCH clauses before introducing the intermediate node and relationship
 	// structure with MERGE. Preserve those paths on the MergeStmt so the
 	// executor can resolve the aliases without silently creating endpoints.
-	if p.curr.Kind == lexer.KindMerge || p.curr.Kind == lexer.KindMatch {
-		prefixMatches := []NodeRef{matchRef}
-		for p.curr.Kind == lexer.KindMatch {
-			p.advance()
-			prefix, prefixErr := p.parseMatchPath()
-			if prefixErr != nil {
-				return NodeRef{}, fmt.Errorf("MATCH before MERGE: %w", prefixErr)
-			}
-			prefixMatches = append(prefixMatches, prefix)
+	if p.curr.Kind == lexer.KindMerge {
+		prefixMatches := paths
+		if len(prefixMatches) == 0 {
+			prefixMatches = []NodeRef{matchRef}
 		}
-		if p.curr.Kind == lexer.KindMerge {
-			mergeRef, mergeErr := p.parseMergeStmt()
-			if mergeErr != nil {
-				return NodeRef{}, mergeErr
-			}
-			if mergeRef.ID >= 0 && int(mergeRef.ID) < len(p.doc.MergeStmts) {
-				p.doc.MergeStmts[mergeRef.ID].PrefixMatchPaths = prefixMatches
-			}
-			return mergeRef, nil
+		mergeRef, err := p.parseMergeStmt()
+		if err != nil {
+			return NodeRef{}, err
 		}
+		p.doc.MergeStmts[mergeRef.ID].PrefixMatchPaths = prefixMatches
+		return mergeRef, nil
 	}
 
 	stmt := SelectStmt{
@@ -319,9 +302,14 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	stmt.GroupBy = p.doc.reusableGroupByArena(p.arenaCursor)
 	stmt.OrderTerms = p.doc.reusableOrderTermsArena(p.arenaCursor)
 	p.arenaCursor++
-	gt := GraphTable{ID: int32(len(p.doc.GraphTables)), MatchPath: matchRef}
-	p.doc.GraphTables = append(p.doc.GraphTables, gt)
-	stmt.FromTable = NodeRef{Kind: NodeKindGraphTable, ID: gt.ID}
+	if len(paths) > 0 {
+		stmt.FromTable = NodeRef{Kind: NodeKindMatchPattern, ID: int32(len(p.doc.MatchPatterns))}
+		p.doc.MatchPatterns = append(p.doc.MatchPatterns, MatchPattern{Paths: paths, ClauseEnds: clauseEnds})
+	} else {
+		gt := GraphTable{ID: int32(len(p.doc.GraphTables)), MatchPath: matchRef}
+		p.doc.GraphTables = append(p.doc.GraphTables, gt)
+		stmt.FromTable = NodeRef{Kind: NodeKindGraphTable, ID: gt.ID}
+	}
 
 	// Cypher places WHERE between the pattern and RETURN.
 	if p.curr.Kind == lexer.KindWhere {
@@ -333,6 +321,9 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		stmt.WhereExpr = where
 	}
 	if p.curr.Kind == lexer.KindDetach || p.curr.Kind == lexer.KindDelete {
+		if len(paths) > 0 {
+			return NodeRef{}, errors.New("MATCH DELETE requires a single graph path")
+		}
 		return p.parseCypherDelete(matchRef, stmt.WhereExpr)
 	}
 
@@ -455,6 +446,38 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	p.doc.groupByArenas[p.arenaCursor-1] = stmt.GroupBy
 	p.doc.orderTermsArenas[p.arenaCursor-1] = stmt.OrderTerms
 	return NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}, nil
+}
+
+func (p *Parser) parseCypherPath() (NodeRef, error) {
+	var pathAliasStart, pathAliasEnd uint32
+	if p.curr.Kind == lexer.KindIdentifier && p.next.Kind == lexer.KindEquals {
+		pathAliasStart, pathAliasEnd = p.curr.Start, p.curr.End
+		p.advance() // =
+		p.advance() // pattern or shortestPath
+	}
+	shortest := p.curr.Kind == lexer.KindShortestPath
+	if shortest {
+		p.advance()
+		if err := p.expect(lexer.KindLeftParen); err != nil {
+			return NodeRef{}, fmt.Errorf("shortestPath: %w", err)
+		}
+	}
+	matchRef, err := p.parseMatchPath()
+	if err != nil {
+		return NodeRef{}, err
+	}
+	if shortest {
+		if err := p.expect(lexer.KindRightParen); err != nil {
+			return NodeRef{}, fmt.Errorf("shortestPath: %w", err)
+		}
+		p.doc.MatchPaths[matchRef.ID].Shortest = true
+	}
+	if pathAliasEnd > pathAliasStart {
+		p.doc.MatchPaths[matchRef.ID].PathAlias = pathAliasStart
+		p.doc.MatchPaths[matchRef.ID].PathAliasEnd = pathAliasEnd
+	}
+
+	return matchRef, nil
 }
 
 func (p *Parser) parseCypherDelete(matchRef NodeRef, where NodeRef) (NodeRef, error) {
@@ -1843,6 +1866,9 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 		p.advance()
 		p.advance()
 	}
+	if p.curr.Kind != lexer.KindLeftParen {
+		return NodeRef{}, errors.New("expected vertex in MATCH path")
+	}
 
 	for {
 		if p.curr.Kind == lexer.KindLeftParen {
@@ -1999,6 +2025,10 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 		}
 	}
 
+	if mp.PathNodesCount%2 == 0 {
+		return NodeRef{}, errors.New("expected vertex after MATCH edge")
+	}
+	mp.ID = int32(len(p.doc.MatchPaths))
 	p.doc.MatchPaths = append(p.doc.MatchPaths, mp)
 	return NodeRef{Kind: NodeKindMatchPath, ID: mp.ID}, nil
 }
@@ -2136,8 +2166,12 @@ func (p *Parser) parseExpr(precedence int) (NodeRef, error) {
 		return NodeRef{}, errParseDepth
 	}
 	p.depth++
-	defer func() { p.depth-- }()
+	ref, err := p.parseExprInner(precedence)
+	p.depth--
+	return ref, err
+}
 
+func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 	// NUD (Null Denotation)
 	var left NodeRef
 	switch p.curr.Kind {

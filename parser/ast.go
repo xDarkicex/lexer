@@ -38,6 +38,7 @@ const (
 	NodeKindPatternComprehension
 	NodeKindShortestPath
 	NodeKindDeleteStmt
+	NodeKindMatchPattern
 )
 
 const (
@@ -76,6 +77,7 @@ type QueryDoc struct {
 	Projections           []Projection
 	TableExprs            []TableExpr
 	GraphTables           []GraphTable
+	MatchPatterns         []MatchPattern
 	MatchPaths            []MatchPath
 	Vertexes              []Vertex
 	VertexLabels          []VertexLabel
@@ -223,7 +225,7 @@ type SelectStmt struct {
 	ProjectionsStart int32 // Index into QueryDoc.Projections
 	ProjectionsCount int32
 	Distinct         bool
-	FromTable        NodeRef // Points to TableExpr or GraphTable
+	FromTable        NodeRef // Points to TableExpr, GraphTable, or MatchPattern
 	Joins            []JoinClause
 	WhereExpr        NodeRef   // Points to BinaryExpr or VectorFunc, etc.
 	GroupBy          []NodeRef // GROUP BY column references
@@ -516,6 +518,19 @@ type GraphTable struct {
 	TableEnd   uint32
 	TableOID   uint32 // Resolved at bind time
 	MatchPath  NodeRef
+}
+
+// MatchPattern is a native Cypher source with multiple paths. Each path
+// references QueryDoc.MatchPaths in source order. ClauseEnds records the
+// exclusive end of each leading MATCH clause in Paths.
+type MatchPattern struct {
+	Paths      []NodeRef
+	ClauseEnds []int
+}
+
+// HasMultiPathMatchSource reports whether the query requires grouped MATCH binding.
+func (d *QueryDoc) HasMultiPathMatchSource() bool {
+	return len(d.MatchPatterns) > 0
 }
 
 // MatchPath represents the entire chain of (a)-[e]->(b)
@@ -997,6 +1012,8 @@ func (d *QueryDoc) Reset() {
 	d.Projections = d.Projections[:0]
 	d.TableExprs = d.TableExprs[:0]
 	d.GraphTables = d.GraphTables[:0]
+	clear(d.MatchPatterns)
+	d.MatchPatterns = d.MatchPatterns[:0]
 	d.MatchPaths = d.MatchPaths[:0]
 	d.Vertexes = d.Vertexes[:0]
 	d.VertexLabels = d.VertexLabels[:0]

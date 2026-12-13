@@ -1,13 +1,13 @@
 package lexer
 
 import (
-	"encoding/binary"
 	"math/bits"
+	"unsafe"
 )
 
-// SWAR (SIMD Within A Register) byte classifiers on uint64. Each helper
-// uses little-endian loads for full 8-byte chunks at any alignment and
-// scans the remaining 0–7 bytes individually.
+// SWAR (SIMD Within A Register) byte classifiers on uint64. The word
+// loops use little-endian byte order. Scalar prefixes align the native
+// loads, and scalar tails scan any remaining bytes.
 //
 // The trick: for a uint64 word `w` holding 8 bytes, find positions where
 // `w[i] == b`:
@@ -17,8 +17,9 @@ import (
 //	mask := (xored - 0x0101010101010101) & ^xored & 0x8080808080808080
 //
 // If the mask is nonzero, its lowest set bit identifies the first
-// match. Borrows can also set bits in later bytes, so searches for
-// non-matches use an exact per-byte mask before inverting it.
+// match. Borrows can also set bits in later bytes. Searches for
+// non-matches use XOR to make matching bytes zero without borrowing
+// across bytes.
 //
 // The range end is clamped to the source length, and uint32 offsets
 // address at most the first 2^32-1 bytes of a source.
@@ -26,7 +27,6 @@ import (
 const (
 	wordBytes      = 8
 	wordMask       = 0x8080808080808080
-	wordLowBits    = 0x7f7f7f7f7f7f7f7f
 	wordReplicator = 0x0101010101010101
 )
 
@@ -37,21 +37,26 @@ func FindByte(src []byte, start, end uint32, b byte) uint32 {
 	if start >= end {
 		return end
 	}
-	src = src[start:end]
+	for start < end && uintptr(unsafe.Pointer(&src[start]))%wordBytes != 0 {
+		if src[start] == b {
+			return start
+		}
+		start++
+	}
 	chunk := uint64(b) * wordReplicator
-	for len(src) >= wordBytes {
-		w := binary.LittleEndian.Uint64(src)
+	for end-start >= wordBytes {
+		w := loadAlignedWord(&src[start])
 		mask := byteMask(w, chunk)
 		if mask != 0 {
 			return start + uint32(bits.TrailingZeros64(mask)>>3)
 		}
-		src = src[wordBytes:]
 		start += wordBytes
 	}
-	for i, c := range src {
-		if c == b {
-			return start + uint32(i)
+	for start < end {
+		if src[start] == b {
+			return start
 		}
+		start++
 	}
 	return end
 }
@@ -63,21 +68,27 @@ func FindByteNot(src []byte, start, end uint32, b byte) uint32 {
 	if start >= end {
 		return end
 	}
-	src = src[start:end]
-	chunk := uint64(b) * wordReplicator
-	for len(src) >= wordBytes {
-		w := binary.LittleEndian.Uint64(src)
-		nonMatch := wordMask &^ exactZeroByteMask(w^chunk)
-		if nonMatch != 0 {
-			return start + uint32(bits.TrailingZeros64(nonMatch)>>3)
+	i := start
+	for i < end && uintptr(unsafe.Pointer(&src[i]))%wordBytes != 0 {
+		if src[i] != b {
+			return i
 		}
-		src = src[wordBytes:]
-		start += wordBytes
+		i++
 	}
-	for i, c := range src {
-		if c != b {
-			return start + uint32(i)
+	chunk := uint64(b) * wordReplicator
+	for end-i >= wordBytes {
+		x := loadAlignedWord(&src[i]) ^ chunk
+		if x != 0 {
+			// The first set bit is in the first byte that differs from b.
+			return i + uint32(bits.TrailingZeros64(x)>>3)
 		}
+		i += wordBytes
+	}
+	for i < end {
+		if src[i] != b {
+			return i
+		}
+		i++
 	}
 	return end
 }
@@ -89,23 +100,35 @@ func SkipWS(src []byte, pos, end uint32) uint32 {
 	if pos >= end {
 		return end
 	}
-	src = src[pos:end]
-	spaceChunk := uint64(' ') * wordReplicator
-	tabChunk := uint64('\t') * wordReplicator
-	for len(src) >= wordBytes {
-		w := binary.LittleEndian.Uint64(src)
-		wsMask := exactZeroByteMask(w^spaceChunk) | exactZeroByteMask(w^tabChunk)
-		nonWS := wordMask &^ wsMask
-		if nonWS != 0 {
-			return pos + uint32(bits.TrailingZeros64(nonWS)>>3)
+	i := pos
+	for i < end && uintptr(unsafe.Pointer(&src[i]))%wordBytes != 0 {
+		if !isWSByte(src[i]) {
+			return i
 		}
-		src = src[wordBytes:]
-		pos += wordBytes
+		i++
 	}
-	for i, c := range src {
-		if !isWSByte(c) {
-			return pos + uint32(i)
+	spaceChunk := uint64(' ') * wordReplicator
+	const tabDelta = uint64(' ' ^ '\t')
+	for end-i >= wordBytes {
+		x := loadAlignedWord(&src[i]) ^ spaceChunk
+		if x == 0 {
+			i += wordBytes
+			continue
 		}
+		// Space is now zero and tab is tabDelta. Use each byte's low bit
+		// to select zero or tabDelta. The product fits within each byte,
+		// so exactly those two values fold to zero without cross-byte carries.
+		nonWS := x ^ ((x & wordReplicator) * tabDelta)
+		if nonWS != 0 {
+			return i + uint32(bits.TrailingZeros64(nonWS)>>3)
+		}
+		i += wordBytes
+	}
+	for i < end {
+		if !isWSByte(src[i]) {
+			return i
+		}
+		i++
 	}
 	return end
 }
@@ -125,30 +148,39 @@ func FindAnyByte6(src []byte, start, end uint32, sig [6]byte) uint32 {
 	if start >= end {
 		return end
 	}
-	src = src[start:end]
+	for start < end && uintptr(unsafe.Pointer(&src[start]))%wordBytes != 0 {
+		if matchesByte6(src[start], sig) {
+			return start
+		}
+		start++
+	}
 	c0 := uint64(sig[0]) * wordReplicator
 	c1 := uint64(sig[1]) * wordReplicator
 	c2 := uint64(sig[2]) * wordReplicator
 	c3 := uint64(sig[3]) * wordReplicator
 	c4 := uint64(sig[4]) * wordReplicator
 	c5 := uint64(sig[5]) * wordReplicator
-	for len(src) >= wordBytes {
-		w := binary.LittleEndian.Uint64(src)
+	for end-start >= wordBytes {
+		w := loadAlignedWord(&src[start])
 		m := byteMask(w, c0) | byteMask(w, c1) | byteMask(w, c2) |
 			byteMask(w, c3) | byteMask(w, c4) | byteMask(w, c5)
 		if m != 0 {
 			return start + uint32(bits.TrailingZeros64(m)>>3)
 		}
-		src = src[wordBytes:]
 		start += wordBytes
 	}
-	for i, c := range src {
-		if c == sig[0] || c == sig[1] || c == sig[2] ||
-			c == sig[3] || c == sig[4] || c == sig[5] {
-			return start + uint32(i)
+	for start < end {
+		if matchesByte6(src[start], sig) {
+			return start
 		}
+		start++
 	}
 	return end
+}
+
+func matchesByte6(b byte, sig [6]byte) bool {
+	return b == sig[0] || b == sig[1] || b == sig[2] ||
+		b == sig[3] || b == sig[4] || b == sig[5]
 }
 
 // byteMask returns a mask whose lowest set bit marks the first byte where
@@ -158,12 +190,14 @@ func byteMask(w, chunk uint64) uint64 {
 	return (x - wordReplicator) &^ x & wordMask
 }
 
-// exactZeroByteMask sets the high bit of each zero byte in w. Clearing the
-// high bits before adding 0x7f prevents carries between bytes. The sum sets
-// the high bit if any lower bit was set, while the OR restores the original
-// high bit so only zero bytes survive the inversion.
-func exactZeroByteMask(w uint64) uint64 {
-	return wordMask &^ (((w & wordLowBits) + wordLowBits) | w)
+// loadAlignedWord requires an 8-byte aligned pointer with eight live
+// bytes. Its callers clamp end to len(src) before checking end-i >= 8.
+func loadAlignedWord(p *byte) uint64 {
+	w := *(*uint64)(unsafe.Pointer(p))
+	if nativeBigEndian {
+		w = bits.ReverseBytes64(w)
+	}
+	return w
 }
 
 // FindAnyByte8 returns the smallest i in [start,end) with src[i] in sigils,
@@ -173,7 +207,12 @@ func FindAnyByte8(src []byte, start, end uint32, sig [8]byte) uint32 {
 	if start >= end {
 		return end
 	}
-	src = src[start:end]
+	for start < end && uintptr(unsafe.Pointer(&src[start]))%wordBytes != 0 {
+		if matchesByte8(src[start], sig) {
+			return start
+		}
+		start++
+	}
 	c := [8]uint64{
 		uint64(sig[0]) * wordReplicator,
 		uint64(sig[1]) * wordReplicator,
@@ -184,21 +223,53 @@ func FindAnyByte8(src []byte, start, end uint32, sig [8]byte) uint32 {
 		uint64(sig[6]) * wordReplicator,
 		uint64(sig[7]) * wordReplicator,
 	}
-	for len(src) >= wordBytes {
-		w := binary.LittleEndian.Uint64(src)
+	for end-start >= wordBytes {
+		w := loadAlignedWord(&src[start])
 		m := byteMask(w, c[0]) | byteMask(w, c[1]) | byteMask(w, c[2]) | byteMask(w, c[3]) |
 			byteMask(w, c[4]) | byteMask(w, c[5]) | byteMask(w, c[6]) | byteMask(w, c[7])
 		if m != 0 {
 			return start + uint32(bits.TrailingZeros64(m)>>3)
 		}
-		src = src[wordBytes:]
 		start += wordBytes
 	}
-	for i, c := range src {
-		if c == sig[0] || c == sig[1] || c == sig[2] || c == sig[3] ||
-			c == sig[4] || c == sig[5] || c == sig[6] || c == sig[7] {
-			return start + uint32(i)
+	for start < end {
+		if matchesByte8(src[start], sig) {
+			return start
 		}
+		start++
+	}
+	return end
+}
+
+func matchesByte8(b byte, sig [8]byte) bool {
+	return b == sig[0] || b == sig[1] || b == sig[2] || b == sig[3] ||
+		b == sig[4] || b == sig[5] || b == sig[6] || b == sig[7]
+}
+
+// findStringSpecial scans for a quote or backslash after the scanner's
+// scalar prefix. The caller has already checked end against len(src).
+func findStringSpecial(src []byte, start, end uint32) uint32 {
+	for start < end && uintptr(unsafe.Pointer(&src[start]))%wordBytes != 0 {
+		if src[start] == '\'' || src[start] == '\\' {
+			return start
+		}
+		start++
+	}
+	const quote = uint64('\'') * wordReplicator
+	const backslash = uint64('\\') * wordReplicator
+	for end-start >= wordBytes {
+		w := loadAlignedWord(&src[start])
+		mask := byteMask(w, quote) | byteMask(w, backslash)
+		if mask != 0 {
+			return start + uint32(bits.TrailingZeros64(mask)>>3)
+		}
+		start += wordBytes
+	}
+	for start < end {
+		if src[start] == '\'' || src[start] == '\\' {
+			return start
+		}
+		start++
 	}
 	return end
 }

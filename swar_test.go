@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"testing"
 	"testing/quick"
+	"unsafe"
 )
 
 // --- Naive baselines for cross-checking ---
@@ -184,18 +185,20 @@ func TestSkipWS_MixedWhitespace(t *testing.T) {
 }
 
 func TestSWARFirstNonMatchAcrossByteBoundaries(t *testing.T) {
-	var src [wordBytes]byte
+	var backing [2 * wordBytes]byte
+	offset := (wordBytes - uintptr(unsafe.Pointer(&backing[0]))%wordBytes) % wordBytes
+	src := backing[offset : offset+wordBytes]
 	for _, b := range []byte{' ', '\t', 0, 0xff} {
 		for i := 1; i < len(src); i++ {
 			for j := range src {
 				src[j] = b
 			}
 			src[i] = b ^ 1
-			if got := FindByteNot(src[:], 0, wordBytes, b); got != uint32(i) {
+			if got := FindByteNot(src, 0, wordBytes, b); got != uint32(i) {
 				t.Errorf("FindByteNot for %q at %d = %d", b, i, got)
 			}
 			if isWSByte(b) {
-				if got := SkipWS(src[:], 0, wordBytes); got != uint32(i) {
+				if got := SkipWS(src, 0, wordBytes); got != uint32(i) {
 					t.Errorf("SkipWS for %q at %d = %d", b, i, got)
 				}
 			}
@@ -221,6 +224,28 @@ func TestSWARClampsSearchEndToSliceLength(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSkipWSMixedWordEveryByte(t *testing.T) {
+	var backing [2 * wordBytes]byte
+	offset := (wordBytes - uintptr(unsafe.Pointer(&backing[0]))%wordBytes) % wordBytes
+	src := backing[offset : offset+wordBytes]
+	for i := range src {
+		src[i] = " \t"[i%2]
+	}
+	for i, original := range src {
+		for c := range 256 {
+			src[i] = byte(c)
+			want := uint32(i)
+			if isWSByte(byte(c)) {
+				want = wordBytes
+			}
+			if got := SkipWS(src, 0, wordBytes); got != want {
+				t.Fatalf("byte %#02x at %d: got %d, want %d", c, i, got, want)
+			}
+		}
+		src[i] = original
 	}
 }
 
