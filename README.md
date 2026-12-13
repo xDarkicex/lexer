@@ -101,11 +101,17 @@ type TokenStream struct {
 }
 ```
 
-For batch/tokenized use cases, collect tokens into a `TokenStream` for optimal cache locality — hot fields are stored in separate contiguous slices.
+Use `(*Scanner).ScanInto(&stream)` to fill a caller-owned `TokenStream` with
+preallocated capacity. Each call resets the slice lengths and reuses their
+backing arrays. It returns the number written and a success flag. An error
+token or insufficient capacity makes the flag false. Use `Scanner.Next`
+when you need to process tokens as they arrive.
 
 ### SWAR Primitives
 
 The byte-scanning functions in `swar.go` cap the supplied end offset at the source length. Their `uint32` offsets can address the first 2³²−1 bytes of an input.
+`FindByteNot` is a public primitive for skipping a run of one byte value. It
+returns the first different byte's index or the clamped end.
 
 ```go
 pos := lexer.FindByte(src, 0, uint32(len(src)), '\n')

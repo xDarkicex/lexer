@@ -39,6 +39,7 @@ const (
 	NodeKindShortestPath
 	NodeKindDeleteStmt
 	NodeKindMatchPattern
+	NodeKindCypherExpression
 )
 
 const (
@@ -78,6 +79,7 @@ type QueryDoc struct {
 	TableExprs            []TableExpr
 	GraphTables           []GraphTable
 	MatchPatterns         []MatchPattern
+	CypherExpressions     []CypherExpression
 	MatchPaths            []MatchPath
 	Vertexes              []Vertex
 	VertexLabels          []VertexLabel
@@ -253,12 +255,15 @@ type SelectStmt struct {
 	PipeWithCount   int32
 	WindowDefsStart int32
 	WindowDefsCount int32
+	CypherWrite     *CypherWriteClause
 }
 
 // WithClause represents a mid-query Cypher WITH projection boundary. It
 // reuses the normal Projection shape so aliases and expression nodes retain
 // the same source-offset and evaluation semantics as SELECT projections.
 type WithClause struct {
+	UnwindExpr  NodeRef
+	UnwindAlias NodeRef
 	ID          int32
 	Distinct    bool
 	Projections []Projection
@@ -275,6 +280,46 @@ type WithClause struct {
 	MatchWhere NodeRef
 	// MatchPattern points to QueryDoc.MatchPatterns for a grouped MATCH.
 	MatchPattern NodeRef
+}
+
+// CypherWriteClause applies SET or DELETE to the bindings of a native pipeline.
+type CypherWriteClause struct {
+	SetStart, SetCount int32
+	DeleteTargets      []NodeRef
+	Detach             bool
+}
+
+// CypherPipelineWrite describes a SELECT-shaped native Cypher write pipeline.
+func (d *QueryDoc) CypherPipelineWrite(id int32) (int32, int32, []NodeRef, bool) {
+	if id < 0 || int(id) >= len(d.SelectStmts) || d.SelectStmts[id].CypherWrite == nil {
+		return 0, 0, nil, false
+	}
+	write := d.SelectStmts[id].CypherWrite
+	return write.SetStart, write.SetCount, write.DeleteTargets, write.Detach
+}
+
+// CypherExpression represents list and map expressions in native Cypher.
+type CypherExpression struct {
+	Operator string
+	Operands []NodeRef
+}
+
+// CypherExpressionParts provides feature detection for clients supporting older lexer releases.
+func (d *QueryDoc) CypherExpressionParts(ref NodeRef) (string, []NodeRef) {
+	if ref.Kind != NodeKindCypherExpression || ref.ID < 0 || int(ref.ID) >= len(d.CypherExpressions) {
+		return "", nil
+	}
+	expr := d.CypherExpressions[ref.ID]
+	return expr.Operator, expr.Operands
+}
+
+// CypherUnwind returns the expression and identifier for an UNWIND pipeline stage.
+func (d *QueryDoc) CypherUnwind(id int32) (NodeRef, NodeRef) {
+	if id < 0 || int(id) >= len(d.WithClauses) {
+		return NodeRef{}, NodeRef{}
+	}
+	clause := &d.WithClauses[id]
+	return clause.UnwindExpr, clause.UnwindAlias
 }
 
 // OrderTerm is one expression and direction in a SELECT ORDER BY list.
@@ -467,11 +512,17 @@ type DeleteStmt struct {
 
 // Projection is a single item in a SELECT list.
 type Projection struct {
-	ID       int32
-	Expr     NodeRef
-	Alias    uint32 // Offset into source string, 0 if none
-	AliasEnd uint32
-	Star     bool // SELECT * — all columns
+	CypherStart, CypherEnd uint32
+	ID                     int32
+	Expr                   NodeRef
+	Alias                  uint32 // Offset into source string, 0 if none
+	AliasEnd               uint32
+	Star                   bool // SELECT * — all columns
+}
+
+// CypherProjectionSpan returns the original expression's source range.
+func (p Projection) CypherProjectionSpan() (uint32, uint32) {
+	return p.CypherStart, p.CypherEnd
 }
 
 // TableExpr represents a standard relational table.
@@ -627,6 +678,8 @@ type MergeStmt struct {
 	PrefixMatchPaths     []NodeRef
 	PrefixClauseEnds     []int // Exclusive end of each MATCH clause in PrefixMatchPaths
 	PrefixClauseWheres   []NodeRef
+	PrefixClauseOptional []bool
+	PrefixPipeline       NodeRef
 	UniversalSetStart    int32
 	UniversalSetCount    int32
 	OnCreateStart        int32
@@ -646,10 +699,22 @@ func (d *QueryDoc) MultiPathMergeMatchWheres(mergeID int32) []NodeRef {
 	return d.MergeStmts[mergeID].PrefixClauseWheres
 }
 
+// CypherMergePrefix returns the pipeline and OPTIONAL flags for grouped MERGE.
+func (d *QueryDoc) CypherMergePrefix(id int32) (NodeRef, []bool) {
+	if id < 0 || int(id) >= len(d.MergeStmts) {
+		return NodeRef{}, nil
+	}
+	stmt := &d.MergeStmts[id]
+	return stmt.PrefixPipeline, stmt.PrefixClauseOptional
+}
+
 // HasGroupedMergeMatchPrefix reports whether a MERGE prefix has a MATCH clause
 // with multiple paths.
 func (d *QueryDoc) HasGroupedMergeMatchPrefix() bool {
 	for _, stmt := range d.MergeStmts {
+		if stmt.PrefixPipeline.Kind != NodeKindUnknown || len(stmt.PrefixClauseWheres) != 0 || len(stmt.PrefixClauseOptional) != 0 {
+			return true
+		}
 		start := 0
 		for _, end := range stmt.PrefixClauseEnds {
 			if end-start > 1 {
@@ -1084,10 +1149,15 @@ func (d *QueryDoc) Reset() {
 	d.ExplainAnalyze = false
 	d.ExplainQueryStart = 0
 	d.ExplainQueryEnd = 0
+	for i := range d.SelectStmts {
+		d.SelectStmts[i].CypherWrite = nil
+	}
 	d.SelectStmts = d.SelectStmts[:0]
 	d.Projections = d.Projections[:0]
 	d.TableExprs = d.TableExprs[:0]
 	d.GraphTables = d.GraphTables[:0]
+	clear(d.CypherExpressions)
+	d.CypherExpressions = d.CypherExpressions[:0]
 	clear(d.MatchPatterns)
 	d.MatchPatterns = d.MatchPatterns[:0]
 	d.MatchPaths = d.MatchPaths[:0]

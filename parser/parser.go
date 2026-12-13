@@ -27,6 +27,8 @@ type Parser struct {
 	arenaCursor         int
 	depth               int
 	pendingProjections  *selectProjections
+	cypher              bool
+	cypherRich          bool
 }
 
 // Parse parses a SQL/PGQ byte stream into the provided QueryDoc.
@@ -55,13 +57,13 @@ func Parse(src []byte, doc *QueryDoc) error {
 				doc.ExplainAnalyze = true
 				p.advance()
 			}
-			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith && !p.isCypherMatch() {
+			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith && !p.isCypherMatch() && !p.isCypherUnwind() {
 				return fmt.Errorf("EXPLAIN requires a SELECT or MATCH query")
 			}
 			doc.ExplainQueryStart = p.curr.Start
 			var stmtRef NodeRef
 			var err error
-			if p.isCypherMatch() {
+			if p.isCypherMatch() || p.isCypherUnwind() {
 				stmtRef, err = p.parseCypherMatchStmt()
 			} else {
 				stmtRef, err = p.parseSelectOrWith()
@@ -90,6 +92,15 @@ func Parse(src []byte, doc *QueryDoc) error {
 			doc.Nodes = append(doc.Nodes, stmtRef)
 		case lexer.KindSelect:
 			stmtRef, err := p.parseSelectStmt()
+			if err != nil {
+				return err
+			}
+			doc.Nodes = append(doc.Nodes, stmtRef)
+		case lexer.KindIdentifier:
+			if !p.isCypherUnwind() {
+				return fmt.Errorf("unexpected statement: %s", p.src[p.curr.Start:p.curr.End])
+			}
+			stmtRef, err := p.parseCypherMatchStmt()
 			if err != nil {
 				return err
 			}
@@ -252,43 +263,45 @@ func (p *Parser) parseSelectOrWith() (NodeRef, error) {
 // multiple paths as a MatchPattern source with clause boundaries.
 func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	sourceStart := p.curr.Start
-	matchRef, pattern, where, err := p.parseCypherMatchClauses()
-	if err != nil {
-		return NodeRef{}, err
+	p.cypher, p.cypherRich = true, false
+	defer func() { p.cypher, p.cypherRich = false, false }()
+	var matchRef, where NodeRef
+	var pattern MatchPattern
+	if p.isCypherMatch() {
+		var err error
+		matchRef, pattern, where, err = p.parseCypherMatchClauses()
+		if err != nil {
+			return NodeRef{}, err
+		}
 	}
 
 	// Graphiti's Kuzu edge-save form binds existing endpoints with separate
 	// MATCH clauses before introducing the intermediate node and relationship
 	// structure with MERGE. Preserve those paths on the MergeStmt so the
 	// executor can resolve the aliases without silently creating endpoints.
-	if p.curr.Kind == lexer.KindMerge {
-		if p.doc.Explain || len(pattern.ClauseOptional) != 0 {
-			return NodeRef{}, errors.New("EXPLAIN and OPTIONAL MATCH prefixes are unsupported for MERGE")
-		}
+	if matchRef.Kind != NodeKindUnknown && p.curr.Kind == lexer.KindMerge {
 		prefixMatches, clauseEnds := pattern.Paths, pattern.ClauseEnds
+		wheres := pattern.ClauseWheres
 		if len(prefixMatches) == 0 {
-			prefixMatches = []NodeRef{matchRef}
-			clauseEnds = []int{1}
+			prefixMatches, clauseEnds = []NodeRef{matchRef}, []int{1}
+			wheres = []NodeRef{where}
 		}
-		grouped := len(prefixMatches) > len(clauseEnds)
-		if !grouped {
-			for _, predicate := range pattern.ClauseWheres {
-				if predicate.Kind != NodeKindUnknown {
-					return NodeRef{}, errors.New("MATCH WHERE before MERGE requires a grouped prefix")
-				}
-			}
-			if where.Kind != NodeKindUnknown {
-				return NodeRef{}, errors.New("MATCH WHERE before MERGE requires a grouped prefix")
-			}
+		grouped := len(prefixMatches) > len(clauseEnds) || len(pattern.ClauseOptional) != 0
+		for _, predicate := range wheres {
+			grouped = grouped || predicate.Kind != NodeKindUnknown
+		}
+		if p.doc.Explain && !grouped {
+			return NodeRef{}, errors.New("EXPLAIN MERGE requires a grouped MATCH prefix")
 		}
 		mergeRef, err := p.parseMergeStmt()
 		if err != nil {
 			return NodeRef{}, err
 		}
-		p.doc.MergeStmts[mergeRef.ID].PrefixMatchPaths = prefixMatches
-		p.doc.MergeStmts[mergeRef.ID].PrefixClauseEnds = clauseEnds
+		merge := &p.doc.MergeStmts[mergeRef.ID]
+		merge.PrefixMatchPaths, merge.PrefixClauseEnds = prefixMatches, clauseEnds
 		if grouped {
-			p.doc.MergeStmts[mergeRef.ID].PrefixClauseWheres = pattern.ClauseWheres
+			merge.PrefixClauseWheres = wheres
+			merge.PrefixClauseOptional = pattern.ClauseOptional
 		}
 		return mergeRef, nil
 	}
@@ -306,16 +319,14 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	p.arenaCursor++
 	if len(pattern.Paths) > 0 {
 		stmt.FromTable = p.appendMatchPattern(pattern)
-	} else {
+	} else if matchRef.Kind != NodeKindUnknown {
 		gt := GraphTable{ID: int32(len(p.doc.GraphTables)), MatchPath: matchRef}
 		p.doc.GraphTables = append(p.doc.GraphTables, gt)
 		stmt.FromTable = NodeRef{Kind: NodeKindGraphTable, ID: gt.ID}
 	}
 
-	if p.curr.Kind == lexer.KindDetach || p.curr.Kind == lexer.KindDelete {
-		if p.doc.Explain || len(pattern.Paths) > 0 {
-			return NodeRef{}, errors.New("MATCH DELETE requires a single graph path")
-		}
+	if len(pattern.Paths) == 0 && matchRef.Kind != NodeKindUnknown && !p.cypherRich && !p.doc.Explain &&
+		(p.curr.Kind == lexer.KindDetach || p.curr.Kind == lexer.KindDelete) {
 		return p.parseCypherDelete(matchRef, stmt.WhereExpr)
 	}
 
@@ -323,8 +334,14 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	// boundary on the SELECT statement. The executor consumes these clauses
 	// before evaluating the final RETURN projection.
 	pipeStart := int32(len(p.doc.WithClauses))
-	for p.curr.Kind == lexer.KindWith {
-		clause, err := p.parseCypherWithClause()
+	for p.curr.Kind == lexer.KindWith || p.isCypherUnwind() {
+		var clause WithClause
+		var err error
+		if p.isCypherUnwind() {
+			clause, err = p.parseCypherUnwind()
+		} else {
+			clause, err = p.parseCypherWithClause()
+		}
 		if err != nil {
 			return NodeRef{}, err
 		}
@@ -351,13 +368,48 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	}
 	stmt.PipeWithStart = pipeStart
 	stmt.PipeWithCount = int32(len(p.doc.WithClauses)) - pipeStart
-	if p.curr.Kind != lexer.KindReturn {
-		return NodeRef{}, fmt.Errorf("MATCH requires RETURN")
+	if p.curr.Kind == lexer.KindMerge {
+		if stmt.FromTable.Kind == NodeKindUnknown {
+			stmt.FromTable = p.appendMatchPattern(MatchPattern{})
+		}
+		stmt.SourceEnd = p.curr.Start
+		p.doc.SelectStmts = append(p.doc.SelectStmts, stmt)
+		p.doc.joinArenas[p.arenaCursor-1] = stmt.Joins
+		p.doc.groupByArenas[p.arenaCursor-1] = stmt.GroupBy
+		p.doc.orderTermsArenas[p.arenaCursor-1] = stmt.OrderTerms
+		ref, err := p.parseMergeStmt()
+		if err != nil {
+			return NodeRef{}, err
+		}
+		p.doc.MergeStmts[ref.ID].PrefixPipeline = NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}
+		return ref, nil
 	}
-	p.advance()
+	switch p.curr.Kind {
+	case lexer.KindSet, lexer.KindDelete, lexer.KindDetach:
+		write, err := p.parseCypherWrite()
+		if err != nil {
+			return NodeRef{}, err
+		}
+		stmt.CypherWrite = &write
+		p.cypherRich = true
+	}
+	hasReturn := p.curr.Kind == lexer.KindReturn
+	if hasReturn {
+		p.advance()
+	} else if stmt.CypherWrite == nil {
+		return NodeRef{}, fmt.Errorf("MATCH requires RETURN")
+	} else if p.curr.Kind != lexer.KindEOF && (p.curr.Kind != lexer.KindError || p.src[p.curr.Start] != ';') {
+		return NodeRef{}, fmt.Errorf("unexpected token after Cypher write: %v", p.curr.Kind)
+	}
+	if p.curr.Kind == lexer.KindDistinct {
+		stmt.Distinct = true
+		p.cypherRich = true
+		p.advance()
+	}
 	local := make([]Projection, 0, 4)
 	for p.curr.Kind != lexer.KindEOF && p.curr.Kind != lexer.KindOrder &&
-		p.curr.Kind != lexer.KindLimit && p.curr.Kind != lexer.KindOffset && p.curr.Kind != lexer.KindSkip {
+		p.curr.Kind != lexer.KindLimit && p.curr.Kind != lexer.KindOffset && p.curr.Kind != lexer.KindSkip &&
+		!(stmt.CypherWrite != nil && p.curr.Kind == lexer.KindError && p.src[p.curr.Start] == ';') {
 		proj, err := p.parseProjection()
 		if err != nil {
 			return NodeRef{}, err
@@ -369,7 +421,7 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		}
 		p.advance()
 	}
-	if len(local) == 0 {
+	if len(local) == 0 && hasReturn {
 		return NodeRef{}, fmt.Errorf("RETURN requires at least one projection")
 	}
 
@@ -426,6 +478,12 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 			stmt.Limit = n.ID
 		}
 		p.advance()
+	}
+	if p.cypherRich && stmt.FromTable.Kind != NodeKindMatchPattern {
+		if matchRef.Kind != NodeKindUnknown {
+			pattern = MatchPattern{Paths: []NodeRef{matchRef}, ClauseEnds: []int{1}, ClauseWheres: []NodeRef{where}}
+		}
+		stmt.FromTable = p.appendMatchPattern(pattern)
 	}
 	stmt.ProjectionsStart = int32(len(p.doc.Projections))
 	for i := range local {
@@ -886,6 +944,17 @@ func (p *Parser) parseMergeStmt() (NodeRef, error) {
 		} else {
 			stmt.OnMatchStart, stmt.OnMatchCount = start, count
 		}
+	}
+	if p.curr.Kind == lexer.KindSet {
+		if stmt.UniversalSetCount != 0 {
+			return NodeRef{}, errors.New("MERGE has more than one unconditional SET clause")
+		}
+		p.advance()
+		stmt.UniversalSetStart = int32(len(p.doc.MergeAssignments))
+		if err := p.parseMergeAssignmentList(); err != nil {
+			return NodeRef{}, err
+		}
+		stmt.UniversalSetCount = int32(len(p.doc.MergeAssignments)) - stmt.UniversalSetStart
 	}
 	if p.curr.Kind == lexer.KindReturning {
 		if err := p.parseReturning(&stmt.Returning, &stmt.ReturningStar); err != nil {
@@ -1462,6 +1531,7 @@ func (p *Parser) parseProjection() (Projection, error) {
 		p.advance()
 		return Projection{ID: int32(len(p.doc.Projections)), Star: true}, nil
 	}
+	start := p.curr.Start
 	expr, err := p.parseExpr(0)
 	if err != nil {
 		return Projection{}, err
@@ -1469,6 +1539,12 @@ func (p *Parser) parseProjection() (Projection, error) {
 	proj := Projection{
 		ID:   int32(len(p.doc.Projections)),
 		Expr: expr,
+	}
+	if p.cypher {
+		proj.CypherStart, proj.CypherEnd = start, p.curr.Start
+		if p.curr.Kind == lexer.KindEOF {
+			proj.CypherEnd = uint32(len(p.src))
+		}
 	}
 	// Optional column alias: SELECT expr AS alias
 	// Keywords are accepted as aliases (e.g., AS similarity).
@@ -2316,7 +2392,7 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 
 		// Peek for dot property access e.g., a.vec — capture the qualifier so
 		// the binder can resolve s.owner_id against the FROM alias s.
-		if p.curr.Kind == lexer.KindDot {
+		if p.curr.Kind == lexer.KindDot && (!p.cypher || p.next.Kind != lexer.KindDot) {
 			p.advance() // dot
 			if isColumnToken(p.curr.Kind) {
 				id.QualStart = id.Start
@@ -2398,14 +2474,14 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 			return NodeRef{}, err
 		}
 
-		vecA, err := p.parseExpr(0)
+		vecA, err := p.parseVectorArgument()
 		if err != nil {
 			return NodeRef{}, err
 		}
 		if err := p.expect(lexer.KindComma); err != nil {
 			return NodeRef{}, err
 		}
-		vecB, err := p.parseExpr(0) // Usually an array, but we just parse it as an expr.
+		vecB, err := p.parseVectorArgument()
 		if err != nil {
 			return NodeRef{}, err
 		}
@@ -2478,7 +2554,7 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 	case lexer.KindLeftBracket:
 		// Graph pattern comprehension: [(a)-[:KNOWS]->(b) | b.id].
 		// Numeric/vector arrays retain the legacy source-backed identifier path.
-		if p.next.Kind == lexer.KindLeftParen {
+		if p.next.Kind == lexer.KindLeftParen && (!p.cypher || p.cypherPatternComprehensionAhead()) {
 			p.advance() // consume [
 			matchRef, err := p.parseMatchPath()
 			if err != nil {
@@ -2507,6 +2583,14 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 			left = NodeRef{Kind: NodeKindPatternComprehension, ID: pc.ID}
 			break
 		}
+		if p.cypher {
+			var err error
+			left, err = p.parseCypherList()
+			if err != nil {
+				return NodeRef{}, err
+			}
+			break
+		}
 		// simple array stub just for testing [1.0, 0.5]
 		// we treat the whole array as an identifier node for now in the AST to save defining Array literal AST nodes
 		start := p.curr.Start
@@ -2524,6 +2608,15 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 		}
 		left = NodeRef{Kind: NodeKindIdentifier, ID: id.ID}
 		p.doc.Identifiers = append(p.doc.Identifiers, id)
+	case lexer.KindLeftBrace:
+		if !p.cypher {
+			return NodeRef{}, fmt.Errorf("unexpected map expression")
+		}
+		var err error
+		left, err = p.parseCypherMap()
+		if err != nil {
+			return NodeRef{}, err
+		}
 	case lexer.KindShortestPath:
 		p.advance()
 		if err := p.expect(lexer.KindLeftParen); err != nil {
@@ -2597,6 +2690,23 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 
 	// LED (Left Denotation)
 	for {
+		if p.cypher && p.curr.Kind == lexer.KindDot && p.next.Kind != lexer.KindDot {
+			p.advance()
+			key, err := p.parseCypherKey()
+			if err != nil {
+				return NodeRef{}, err
+			}
+			left = p.cypherExpr("property", left, key)
+			continue
+		}
+		if p.cypher && p.curr.Kind == lexer.KindLeftBracket {
+			var err error
+			left, err = p.parseCypherSubscript(left)
+			if err != nil {
+				return NodeRef{}, err
+			}
+			continue
+		}
 		// PostgreSQL/SQLAlchemy JSONB subscripting (`payload['profile']`) is
 		// equivalent to JSON value extraction. Lower it to the existing JSON
 		// extraction binary-expression path so execution and indexes share the
@@ -2757,6 +2867,14 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 				paramRef, err := p.parseExpr(prec)
 				if err != nil {
 					return NodeRef{}, fmt.Errorf("IN parameter: %w", err)
+				}
+				if p.cypher && paramRef.Kind != NodeKindIdentifier {
+					operator := "in"
+					if isNot {
+						operator = "not_in"
+					}
+					left = p.cypherExpr(operator, left, paramRef)
+					continue
 				}
 				if paramRef.Kind != NodeKindIdentifier {
 					return NodeRef{}, fmt.Errorf("IN expects a list parameter")
@@ -2923,6 +3041,12 @@ func (p *Parser) parseAggregate() (NodeRef, error) {
 }
 
 func (p *Parser) parseFunctionExpr() (NodeRef, error) {
+	if p.cypher {
+		switch strings.ToLower(string(p.src[p.curr.Start:p.curr.End])) {
+		case "nodes", "relationships", "length", "size", "collect", "coalesce", "type":
+			p.cypherRich = true
+		}
+	}
 	// Reserve the function arena slot before parsing arguments. Nested calls
 	// such as RRF(..., FTS_RANK(...)) would otherwise both observe the same
 	// len(FunctionExprs) and receive ID 0, causing the outer AST node to point

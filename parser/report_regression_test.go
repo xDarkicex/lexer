@@ -207,7 +207,7 @@ func TestParseMalformedMatchPatternList(t *testing.T) {
 		"MATCH (a), RETURN a",
 		"MATCH (a), p = RETURN a",
 		"MATCH (a), (b)-[r]-> RETURN a",
-		"MATCH (a), (b) DELETE a",
+		"MATCH (a), (b) DELETE",
 	} {
 		if err := Parse([]byte(query), &doc); err == nil {
 			t.Errorf("accepted invalid query %q", query)
