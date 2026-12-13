@@ -283,12 +283,14 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		prefixMatches := paths
 		if len(prefixMatches) == 0 {
 			prefixMatches = []NodeRef{matchRef}
+			clauseEnds = []int{1}
 		}
 		mergeRef, err := p.parseMergeStmt()
 		if err != nil {
 			return NodeRef{}, err
 		}
 		p.doc.MergeStmts[mergeRef.ID].PrefixMatchPaths = prefixMatches
+		p.doc.MergeStmts[mergeRef.ID].PrefixClauseEnds = clauseEnds
 		return mergeRef, nil
 	}
 
@@ -3146,9 +3148,11 @@ func aggregateFuncFromKind(k lexer.Kind) AggregateFunc {
 func (p *Parser) parseEdgeQuantifier(edge *Edge) error {
 	switch p.curr.Kind {
 	case lexer.KindPlus:
+		edge.quantified = true
 		p.advance()
 		edge.QuantMin, edge.QuantMax = 1, QuantUnbounded
 	case lexer.KindAsterisk:
+		edge.quantified = true
 		p.advance()
 		if p.curr.Kind != lexer.KindNumber {
 			edge.QuantMin, edge.QuantMax = 0, QuantUnbounded
@@ -3169,6 +3173,7 @@ func (p *Parser) parseEdgeQuantifier(edge *Edge) error {
 		}
 		edge.QuantMin, edge.QuantMax = minHops, maxHops
 	case lexer.KindLeftBrace:
+		edge.quantified = true
 		p.advance()
 		minHops, err := p.parseUint16()
 		if err != nil {

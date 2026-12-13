@@ -247,7 +247,7 @@ func TestParseConsecutiveMatchPatternLists(t *testing.T) {
 	if err := Parse([]byte(pattern+" MERGE (a)-[:LINK]->(d)"), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if got := doc.MergeStmts[0]; !slices.Equal(got.PrefixMatchPaths, want) || got.MatchPath != (NodeRef{Kind: NodeKindMatchPath, ID: 4}) {
+	if got := doc.MergeStmts[0]; !doc.HasGroupedMergeMatchPrefix() || !slices.Equal(got.PrefixClauseEnds, []int{2, 4}) || !slices.Equal(got.PrefixMatchPaths, want) || got.MatchPath != (NodeRef{Kind: NodeKindMatchPath, ID: 4}) {
 		t.Fatalf("unexpected MERGE paths: %+v", got)
 	}
 }

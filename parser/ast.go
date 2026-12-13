@@ -533,6 +533,15 @@ func (d *QueryDoc) HasMultiPathMatchSource() bool {
 	return len(d.MatchPatterns) > 0
 }
 
+// MultiPathMatchSource returns the paths and clause ends for a MATCH source.
+func (d *QueryDoc) MultiPathMatchSource(ref NodeRef) ([]NodeRef, []int) {
+	if ref.Kind != NodeKindMatchPattern || ref.ID < 0 || int(ref.ID) >= len(d.MatchPatterns) {
+		return nil, nil
+	}
+	pattern := d.MatchPatterns[ref.ID]
+	return pattern.Paths, pattern.ClauseEnds
+}
+
 // MatchPath represents the entire chain of (a)-[e]->(b)
 type MatchPath struct {
 	ID            int32
@@ -590,6 +599,7 @@ type MergeStmt struct {
 	// Kuzu-shaped edge-save queries and must resolve existing endpoints before
 	// the MERGE executor is allowed to create intermediate vertices.
 	PrefixMatchPaths     []NodeRef
+	PrefixClauseEnds     []int // Exclusive end of each MATCH clause in PrefixMatchPaths
 	UniversalSetStart    int32
 	UniversalSetCount    int32
 	OnCreateStart        int32
@@ -599,6 +609,21 @@ type MergeStmt struct {
 	Returning            []NodeRef
 	ReturningStar        bool
 	ReturningProjections []Projection
+}
+
+// HasGroupedMergeMatchPrefix reports whether a MERGE prefix has a MATCH clause
+// with multiple paths.
+func (d *QueryDoc) HasGroupedMergeMatchPrefix() bool {
+	for _, stmt := range d.MergeStmts {
+		start := 0
+		for _, end := range stmt.PrefixClauseEnds {
+			if end-start > 1 {
+				return true
+			}
+			start = end
+		}
+	}
+	return false
 }
 
 type MergeAssignment struct {
@@ -615,6 +640,7 @@ type Edge struct {
 	TypeEnd    uint32
 	ExtraTypes []ColumnRef // Additional edge types in pipe-OR patterns (e.g., B, C in [:A|B|C])
 	Direction  int8        // -1: left, 0: undirected, 1: right
+	quantified bool
 
 	// Path quantifier: controls hop count for multi-hop traversals.
 	// No quantifier (default): QuantMin=0, QuantMax=0 → exactly 1 hop.
@@ -629,6 +655,11 @@ type Edge struct {
 	// [r:RELATES WHERE r.weight > 0.8]. The expression remains in the
 	// existing expression arena so lowering can validate it without reparsing.
 	Predicate NodeRef
+}
+
+// HasQuantifier distinguishes an explicit hop range from an ordinary edge.
+func (e Edge) HasQuantifier() bool {
+	return e.quantified || e.QuantMin != 0 || e.QuantMax != 0
 }
 
 // QuantUnbounded is the sentinel value for an unbounded max hop count.
