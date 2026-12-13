@@ -522,13 +522,14 @@ type GraphTable struct {
 	MatchPath  NodeRef
 }
 
-// MatchPattern is a native Cypher source with multiple paths. Each path
+// MatchPattern is a native Cypher source evaluated as a clause pipeline. Each path
 // references QueryDoc.MatchPaths in source order. ClauseEnds records the
 // exclusive end of each leading MATCH clause in Paths.
 type MatchPattern struct {
-	Paths        []NodeRef
-	ClauseEnds   []int
-	ClauseWheres []NodeRef // One predicate per clause, zero when WHERE is absent
+	Paths          []NodeRef
+	ClauseEnds     []int
+	ClauseWheres   []NodeRef // One predicate per clause, zero when WHERE is absent
+	ClauseOptional []bool    // Optional flags, omitted when all clauses are mandatory
 }
 
 // HasMultiPathMatchSource reports whether the query requires grouped MATCH binding.
@@ -549,6 +550,14 @@ func (d *QueryDoc) MultiPathMatchClauses(ref NodeRef) ([]NodeRef, []int, []NodeR
 	}
 	pattern := d.MatchPatterns[ref.ID]
 	return pattern.Paths, pattern.ClauseEnds, pattern.ClauseWheres
+}
+
+// MultiPathMatchOptional returns the optional flags for a grouped source.
+func (d *QueryDoc) MultiPathMatchOptional(ref NodeRef) []bool {
+	if ref.Kind != NodeKindMatchPattern || ref.ID < 0 || int(ref.ID) >= len(d.MatchPatterns) {
+		return nil
+	}
+	return d.MatchPatterns[ref.ID].ClauseOptional
 }
 
 // MultiPathMatchAfterWith returns the grouped MATCH following a WITH clause.
@@ -617,6 +626,7 @@ type MergeStmt struct {
 	// the MERGE executor is allowed to create intermediate vertices.
 	PrefixMatchPaths     []NodeRef
 	PrefixClauseEnds     []int // Exclusive end of each MATCH clause in PrefixMatchPaths
+	PrefixClauseWheres   []NodeRef
 	UniversalSetStart    int32
 	UniversalSetCount    int32
 	OnCreateStart        int32
@@ -626,6 +636,14 @@ type MergeStmt struct {
 	Returning            []NodeRef
 	ReturningStar        bool
 	ReturningProjections []Projection
+}
+
+// MultiPathMergeMatchWheres exposes the WHERE predicate for each MERGE prefix clause.
+func (d *QueryDoc) MultiPathMergeMatchWheres(mergeID int32) []NodeRef {
+	if mergeID < 0 || int(mergeID) >= len(d.MergeStmts) {
+		return nil
+	}
+	return d.MergeStmts[mergeID].PrefixClauseWheres
 }
 
 // HasGroupedMergeMatchPrefix reports whether a MERGE prefix has a MATCH clause
@@ -650,14 +668,15 @@ type MergeAssignment struct {
 
 // Edge represents -[e]- or -> graph connections, with optional type annotation.
 type Edge struct {
-	ID         int32
-	Alias      uint32 // Offset to alias (e.g., 'e' in -[e]->)
-	AliasEnd   uint32
-	TypeStart  uint32 // Offset to primary edge type identifier (e.g., 'KNOWS' in [e:KNOWS]), 0 if no type
-	TypeEnd    uint32
-	ExtraTypes []ColumnRef // Additional edge types in pipe-OR patterns (e.g., B, C in [:A|B|C])
-	Direction  int8        // -1: left, 0: undirected, 1: right
-	quantified bool
+	ID          int32
+	Alias       uint32 // Offset to alias (e.g., 'e' in -[e]->)
+	AliasEnd    uint32
+	TypeStart   uint32 // Offset to primary edge type identifier (e.g., 'KNOWS' in [e:KNOWS]), 0 if no type
+	TypeEnd     uint32
+	ExtraTypes  []ColumnRef // Additional edge types in pipe-OR patterns (e.g., B, C in [:A|B|C])
+	Direction   int8        // -1: left, 0: undirected, 1: right
+	quantified  bool
+	bracketStar bool
 
 	// Path quantifier: controls hop count for multi-hop traversals.
 	// No quantifier (default): QuantMin=0, QuantMax=0 → exactly 1 hop.
@@ -677,6 +696,15 @@ type Edge struct {
 // HasQuantifier distinguishes an explicit hop range from an ordinary edge.
 func (e Edge) HasQuantifier() bool {
 	return e.quantified || e.QuantMin != 0 || e.QuantMax != 0
+}
+
+// CypherMinHops resolves bare bracket star as one or more hops, while
+// retaining the historical zero-or-more spelling ->* outside the brackets.
+func (e Edge) CypherMinHops() uint16 {
+	if e.bracketStar {
+		return 1
+	}
+	return e.QuantMin
 }
 
 // QuantUnbounded is the sentinel value for an unbounded max hop count.

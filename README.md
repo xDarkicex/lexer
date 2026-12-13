@@ -77,7 +77,7 @@ In graph patterns, `--` and `-->` between parenthesized vertices are anonymous C
 
 After a complete graph vertex, a `--` token recognized as a line comment ends edge recognition, even across a newline. A block comment preserves the graph pattern, as in `MATCH (a) /* note */ --> (b) RETURN b`. In graph context, `MATCH (a) -- (b) RETURN b` denotes an undirected edge.
 
-A native `MATCH` can supply comma-separated paths, including named paths such as `MATCH (a), p = (b)-->(c) RETURN c`. A grouped source can start a query or follow `WITH`. The parser represents it as `NodeKindMatchPattern`, with ordered path references, clause boundaries, and each clause's `WHERE` predicate in `QueryDoc.MatchPatterns`.
+A native `MATCH` can supply comma-separated paths, including named paths such as `MATCH (a), p = (b)-->(c) RETURN p`. Grouped `MATCH` and `OPTIONAL MATCH` can start a query or follow `WITH`. The parser represents them as `NodeKindMatchPattern`, with ordered path references, clause boundaries, per-clause `WHERE` predicates, and optional-clause flags. Each path preserves its name and `shortestPath()` marker. A grouped prefix before `MERGE` records the same mandatory clause boundaries and predicates on the merge statement.
 
 ### Token
 

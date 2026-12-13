@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] — 2026-12-12
+
+### Added
+
+- Parse native `OPTIONAL MATCH`, grouped `EXPLAIN MATCH`, named paths and `shortestPath` after `WITH`, and grouped MERGE prefix `WHERE` predicates.
+- Add Cypher star quantifier forms (`*`, `*n`, `*n..m`, `*..m`; bracketed `*` means one-or-more) and expose `ClauseOptional`, `PrefixClauseWheres`, and `CypherMinHops` for execution.
+
+### Fixed
+
+- Reject malformed or overflowing edge quantifiers instead of silently wrapping the hop count.
+
 ## [0.1.14] — 2026-12-12
 
 ### Added

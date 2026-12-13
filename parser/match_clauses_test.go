@@ -44,13 +44,17 @@ func TestParseGroupedCypherMatchAfterWith(t *testing.T) {
 	if second.MatchPattern.Kind != NodeKindUnknown || second.MatchPath.Kind != NodeKindMatchPath || second.MatchWhere.Kind != NodeKindBinaryExpr {
 		t.Fatalf("single-path WITH MATCH: %+v", second)
 	}
-	for _, query := range []string{
-		"MATCH (a) WITH a MATCH p = (a)-->(b) RETURN p",
-		"MATCH (a) WITH a MATCH shortestPath((a)-->(b)) RETURN b",
-	} {
-		if err := Parse([]byte(query), &doc); err == nil {
-			t.Errorf("parsed unsupported path after WITH: %s", query)
-		}
+	query := []byte("MATCH (a) WITH a MATCH p = shortestPath((a)-->(b)) RETURN p")
+	if err := Parse(query, &doc); err != nil {
+		t.Fatal(err)
+	}
+	paths, ends, wheres = doc.MultiPathMatchClauses(doc.MultiPathMatchAfterWith(0))
+	if len(paths) != 1 || !slices.Equal(ends, []int{1}) || len(wheres) != 1 {
+		t.Fatalf("named path after WITH: %+v %+v %+v", paths, ends, wheres)
+	}
+	path := doc.MatchPaths[paths[0].ID]
+	if !path.Shortest || string(query[path.PathAlias:path.PathAliasEnd]) != "p" {
+		t.Fatalf("path alias or shortestPath lost: %+v", path)
 	}
 }
 
@@ -59,6 +63,8 @@ func FuzzParseCypherMatchClauses(f *testing.F) {
 		"MATCH (a) WHERE a.x = 1 MATCH (b), (c) RETURN c",
 		"MATCH (a), (b) WHERE a.x = b.x MATCH (b)-->(c) WHERE c.y = 2 RETURN c",
 		"MATCH (a) WITH a MATCH (a), (b) WHERE b.x = 1 MATCH (c) WITH c MATCH (d) RETURN d",
+		"EXPLAIN MATCH (a) OPTIONAL MATCH p = (a)-[:R*1..2]->(b), (c) RETURN p",
+		"MATCH (a), (b) WHERE a.id = 1 MATCH (c) WHERE c.id = 2 MERGE (b)-[:R]->(c)",
 	} {
 		f.Add(seed)
 	}
@@ -73,6 +79,9 @@ func FuzzParseCypherMatchClauses(f *testing.F) {
 		for _, pattern := range doc.MatchPatterns {
 			if len(pattern.ClauseEnds) != len(pattern.ClauseWheres) || len(pattern.ClauseEnds) == 0 {
 				t.Fatalf("clause/predicate count mismatch: %+v", pattern)
+			}
+			if len(pattern.ClauseOptional) != 0 && len(pattern.ClauseOptional) != len(pattern.ClauseEnds) {
+				t.Fatalf("optional flag count differs from clause count: %+v", pattern)
 			}
 			last := 0
 			for _, end := range pattern.ClauseEnds {

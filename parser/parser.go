@@ -55,11 +55,17 @@ func Parse(src []byte, doc *QueryDoc) error {
 				doc.ExplainAnalyze = true
 				p.advance()
 			}
-			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith {
-				return fmt.Errorf("EXPLAIN requires a SELECT query")
+			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith && !p.isCypherMatch() {
+				return fmt.Errorf("EXPLAIN requires a SELECT or MATCH query")
 			}
 			doc.ExplainQueryStart = p.curr.Start
-			stmtRef, err := p.parseSelectOrWith()
+			var stmtRef NodeRef
+			var err error
+			if p.isCypherMatch() {
+				stmtRef, err = p.parseCypherMatchStmt()
+			} else {
+				stmtRef, err = p.parseSelectOrWith()
+			}
 			if err != nil {
 				return err
 			}
@@ -88,7 +94,10 @@ func Parse(src []byte, doc *QueryDoc) error {
 				return err
 			}
 			doc.Nodes = append(doc.Nodes, stmtRef)
-		case lexer.KindMatch:
+		case lexer.KindMatch, lexer.KindOptional:
+			if !p.isCypherMatch() {
+				return fmt.Errorf("expected MATCH after OPTIONAL")
+			}
 			stmtRef, err := p.parseCypherMatchStmt()
 			if err != nil {
 				return err
@@ -253,18 +262,24 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	// structure with MERGE. Preserve those paths on the MergeStmt so the
 	// executor can resolve the aliases without silently creating endpoints.
 	if p.curr.Kind == lexer.KindMerge {
-		for _, predicate := range pattern.ClauseWheres {
-			if predicate.Kind != NodeKindUnknown {
-				return NodeRef{}, errors.New("MATCH WHERE before MERGE is unsupported")
-			}
-		}
-		if where.Kind != NodeKindUnknown {
-			return NodeRef{}, errors.New("MATCH WHERE before MERGE is unsupported")
+		if p.doc.Explain || len(pattern.ClauseOptional) != 0 {
+			return NodeRef{}, errors.New("EXPLAIN and OPTIONAL MATCH prefixes are unsupported for MERGE")
 		}
 		prefixMatches, clauseEnds := pattern.Paths, pattern.ClauseEnds
 		if len(prefixMatches) == 0 {
 			prefixMatches = []NodeRef{matchRef}
 			clauseEnds = []int{1}
+		}
+		grouped := len(prefixMatches) > len(clauseEnds)
+		if !grouped {
+			for _, predicate := range pattern.ClauseWheres {
+				if predicate.Kind != NodeKindUnknown {
+					return NodeRef{}, errors.New("MATCH WHERE before MERGE requires a grouped prefix")
+				}
+			}
+			if where.Kind != NodeKindUnknown {
+				return NodeRef{}, errors.New("MATCH WHERE before MERGE requires a grouped prefix")
+			}
 		}
 		mergeRef, err := p.parseMergeStmt()
 		if err != nil {
@@ -272,6 +287,9 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		}
 		p.doc.MergeStmts[mergeRef.ID].PrefixMatchPaths = prefixMatches
 		p.doc.MergeStmts[mergeRef.ID].PrefixClauseEnds = clauseEnds
+		if grouped {
+			p.doc.MergeStmts[mergeRef.ID].PrefixClauseWheres = pattern.ClauseWheres
+		}
 		return mergeRef, nil
 	}
 
@@ -295,7 +313,7 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	}
 
 	if p.curr.Kind == lexer.KindDetach || p.curr.Kind == lexer.KindDelete {
-		if len(pattern.Paths) > 0 {
+		if p.doc.Explain || len(pattern.Paths) > 0 {
 			return NodeRef{}, errors.New("MATCH DELETE requires a single graph path")
 		}
 		return p.parseCypherDelete(matchRef, stmt.WhereExpr)
@@ -310,7 +328,7 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		if err != nil {
 			return NodeRef{}, err
 		}
-		if p.curr.Kind == lexer.KindMatch {
+		if p.isCypherMatch() {
 			matchPath, pattern, predicate, err := p.parseCypherMatchClauses()
 			if err != nil {
 				return NodeRef{}, fmt.Errorf("MATCH after WITH: %w", err)
@@ -320,10 +338,13 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 			} else {
 				path := p.doc.MatchPaths[matchPath.ID]
 				if path.Shortest || path.PathAliasEnd > path.PathAlias {
-					return NodeRef{}, errors.New("named paths and shortestPath after WITH are unsupported")
+					clause.MatchPattern = p.appendMatchPattern(MatchPattern{
+						Paths: []NodeRef{matchPath}, ClauseEnds: []int{1}, ClauseWheres: []NodeRef{predicate},
+					})
+				} else {
+					clause.MatchPath = matchPath
+					clause.MatchWhere = predicate
 				}
-				clause.MatchPath = matchPath
-				clause.MatchWhere = predicate
 			}
 		}
 		p.doc.WithClauses = append(p.doc.WithClauses, clause)
@@ -422,9 +443,22 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	return NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}, nil
 }
 
-// parseCypherMatchClauses leaves the grouped pattern empty for a single path.
-func (p *Parser) parseCypherMatchClauses() (NodeRef, MatchPattern, NodeRef, error) {
+func (p *Parser) isCypherMatch() bool {
+	return p.curr.Kind == lexer.KindMatch || p.curr.Kind == lexer.KindOptional && p.next.Kind == lexer.KindMatch
+}
+
+func (p *Parser) startCypherMatchClause() bool {
+	optional := p.curr.Kind == lexer.KindOptional
+	if optional {
+		p.advance()
+	}
 	p.advance() // MATCH
+	return optional
+}
+
+// parseCypherMatchClauses leaves the grouped pattern empty for a single mandatory path.
+func (p *Parser) parseCypherMatchClauses() (NodeRef, MatchPattern, NodeRef, error) {
+	optional := p.startCypherMatchClause()
 	first, err := p.parseCypherPath()
 	if err != nil {
 		return NodeRef{}, MatchPattern{}, NodeRef{}, err
@@ -450,18 +484,24 @@ func (p *Parser) parseCypherMatchClauses() (NodeRef, MatchPattern, NodeRef, erro
 				return NodeRef{}, MatchPattern{}, NodeRef{}, fmt.Errorf("MATCH WHERE: %w", err)
 			}
 		}
-		more := p.curr.Kind == lexer.KindMatch
-		if more && len(pattern.Paths) == 0 {
+		more := p.isCypherMatch()
+		if (more || optional) && len(pattern.Paths) == 0 {
 			pattern.Paths = append(pattern.Paths, first)
 		}
 		if len(pattern.Paths) > 0 {
 			pattern.ClauseEnds = append(pattern.ClauseEnds, len(pattern.Paths))
 			pattern.ClauseWheres = append(pattern.ClauseWheres, where)
+			if optional && pattern.ClauseOptional == nil {
+				pattern.ClauseOptional = make([]bool, len(pattern.ClauseEnds)-1, len(pattern.ClauseEnds))
+			}
+			if pattern.ClauseOptional != nil {
+				pattern.ClauseOptional = append(pattern.ClauseOptional, optional)
+			}
 		}
 		if !more {
 			return first, pattern, where, nil
 		}
-		p.advance()
+		optional = p.startCypherMatchClause()
 		path, err := p.parseCypherPath()
 		if err != nil {
 			return NodeRef{}, MatchPattern{}, NodeRef{}, fmt.Errorf("consecutive MATCH clause: %w", err)
@@ -551,7 +591,7 @@ func (p *Parser) parseCypherWithClause() (WithClause, error) {
 	for {
 		if p.curr.Kind == lexer.KindWhere || p.curr.Kind == lexer.KindOrder ||
 			p.curr.Kind == lexer.KindSkip || p.curr.Kind == lexer.KindLimit ||
-			p.curr.Kind == lexer.KindWith || p.curr.Kind == lexer.KindMatch ||
+			p.curr.Kind == lexer.KindWith || p.isCypherMatch() ||
 			p.curr.Kind == lexer.KindReturn || p.curr.Kind == lexer.KindEOF {
 			break
 		}
@@ -615,6 +655,14 @@ func (p *Parser) parseCypherWithClause() (WithClause, error) {
 		} else {
 			clause.Limit = expr
 		}
+	}
+	if p.curr.Kind == lexer.KindWhere && clause.Where.Kind == NodeKindUnknown {
+		p.advance()
+		where, err := p.parseExpr(0)
+		if err != nil {
+			return WithClause{}, err
+		}
+		clause.Where = where
 	}
 	return clause, nil
 }
@@ -2006,7 +2054,7 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 					e.Predicate = predicate
 				}
 				// Quantifier inside bracket: [e*1..3] or [e:TYPE*1..3]
-				if err := p.parseEdgeQuantifier(&e); err != nil {
+				if err := p.parseEdgeQuantifier(&e, true); err != nil {
 					return NodeRef{}, err
 				}
 				if p.curr.Kind == lexer.KindWhere {
@@ -2042,7 +2090,7 @@ func (p *Parser) parseMatchPath() (NodeRef, error) {
 				return NodeRef{}, errors.New("expected edge closure")
 			}
 
-			if err := p.parseEdgeQuantifier(&e); err != nil {
+			if err := p.parseEdgeQuantifier(&e, false); err != nil {
 				return NodeRef{}, err
 			}
 			p.doc.Edges = append(p.doc.Edges, e)
@@ -3171,7 +3219,7 @@ func aggregateFuncFromKind(k lexer.Kind) AggregateFunc {
 	}
 }
 
-func (p *Parser) parseEdgeQuantifier(edge *Edge) error {
+func (p *Parser) parseEdgeQuantifier(edge *Edge, bracketed bool) error {
 	switch p.curr.Kind {
 	case lexer.KindPlus:
 		edge.quantified = true
@@ -3180,18 +3228,30 @@ func (p *Parser) parseEdgeQuantifier(edge *Edge) error {
 	case lexer.KindAsterisk:
 		edge.quantified = true
 		p.advance()
-		if p.curr.Kind != lexer.KindNumber {
+		minHops := uint16(1)
+		if p.curr.Kind == lexer.KindNumber {
+			var err error
+			minHops, err = p.parseUint16()
+			if err != nil {
+				return err
+			}
+			if p.curr.Kind != lexer.KindDot {
+				edge.QuantMin, edge.QuantMax = minHops, minHops
+				return nil
+			}
+		} else if p.curr.Kind != lexer.KindDot {
 			edge.QuantMin, edge.QuantMax = 0, QuantUnbounded
+			edge.bracketStar = bracketed
 			return nil
-		}
-		minHops, err := p.parseUint16()
-		if err != nil {
-			return err
 		}
 		for range 2 {
 			if err := p.expect(lexer.KindDot); err != nil {
 				return fmt.Errorf("edge quantifier: %w", err)
 			}
+		}
+		if p.curr.Kind != lexer.KindNumber {
+			edge.QuantMin, edge.QuantMax = minHops, QuantUnbounded
+			return nil
 		}
 		maxHops, err := p.parseUint16()
 		if err != nil {
