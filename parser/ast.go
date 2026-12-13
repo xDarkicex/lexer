@@ -273,6 +273,8 @@ type WithClause struct {
 	// the next MATCH can consume the rows materialized by this WITH.
 	MatchPath  NodeRef
 	MatchWhere NodeRef
+	// MatchPattern points to QueryDoc.MatchPatterns for a grouped MATCH.
+	MatchPattern NodeRef
 }
 
 // OrderTerm is one expression and direction in a SELECT ORDER BY list.
@@ -524,8 +526,9 @@ type GraphTable struct {
 // references QueryDoc.MatchPaths in source order. ClauseEnds records the
 // exclusive end of each leading MATCH clause in Paths.
 type MatchPattern struct {
-	Paths      []NodeRef
-	ClauseEnds []int
+	Paths        []NodeRef
+	ClauseEnds   []int
+	ClauseWheres []NodeRef // One predicate per clause, zero when WHERE is absent
 }
 
 // HasMultiPathMatchSource reports whether the query requires grouped MATCH binding.
@@ -535,11 +538,25 @@ func (d *QueryDoc) HasMultiPathMatchSource() bool {
 
 // MultiPathMatchSource returns the paths and clause ends for a MATCH source.
 func (d *QueryDoc) MultiPathMatchSource(ref NodeRef) ([]NodeRef, []int) {
+	paths, ends, _ := d.MultiPathMatchClauses(ref)
+	return paths, ends
+}
+
+// MultiPathMatchClauses returns the path ranges and WHERE predicates for ref.
+func (d *QueryDoc) MultiPathMatchClauses(ref NodeRef) ([]NodeRef, []int, []NodeRef) {
 	if ref.Kind != NodeKindMatchPattern || ref.ID < 0 || int(ref.ID) >= len(d.MatchPatterns) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	pattern := d.MatchPatterns[ref.ID]
-	return pattern.Paths, pattern.ClauseEnds
+	return pattern.Paths, pattern.ClauseEnds, pattern.ClauseWheres
+}
+
+// MultiPathMatchAfterWith returns the grouped MATCH following a WITH clause.
+func (d *QueryDoc) MultiPathMatchAfterWith(clauseID int32) NodeRef {
+	if clauseID < 0 || int(clauseID) >= len(d.WithClauses) {
+		return NodeRef{}
+	}
+	return d.WithClauses[clauseID].MatchPattern
 }
 
 // MatchPath represents the entire chain of (a)-[e]->(b)
