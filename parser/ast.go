@@ -198,6 +198,7 @@ const (
 
 // JoinClause represents a JOIN ... ON clause, or a JOIN MATCH graph join.
 type JoinClause struct {
+	MatchGroup NodeRef
 	TableStart uint32
 	TableEnd   uint32
 	Alias      uint32 // offset to alias, 0 if none
@@ -221,6 +222,7 @@ type JoinClause struct {
 
 // SelectStmt represents a SELECT query.
 type SelectStmt struct {
+	GraphSnapshot    NodeRef
 	ID               int32
 	SourceStart      uint32
 	SourceEnd        uint32
@@ -258,10 +260,19 @@ type SelectStmt struct {
 	CypherWrite     *CypherWriteClause
 }
 
+// NativeMatchSnapshot returns the AS OF clause of a native graph read.
+func (d *QueryDoc) NativeMatchSnapshot(id int32) NodeRef {
+	if id < 0 || int(id) >= len(d.SelectStmts) {
+		return NodeRef{}
+	}
+	return d.SelectStmts[id].GraphSnapshot
+}
+
 // WithClause represents a mid-query Cypher WITH projection boundary. It
 // reuses the normal Projection shape so aliases and expression nodes retain
 // the same source-offset and evaluation semantics as SELECT projections.
 type WithClause struct {
+	CallGraph   NodeRef
 	UnwindExpr  NodeRef
 	UnwindAlias NodeRef
 	ID          int32
@@ -284,9 +295,18 @@ type WithClause struct {
 
 // CypherWriteClause applies SET or DELETE to the bindings of a native pipeline.
 type CypherWriteClause struct {
+	CreatePaths        []NodeRef
 	SetStart, SetCount int32
 	DeleteTargets      []NodeRef
 	Detach             bool
+}
+
+// CypherPipelineCreates returns the CREATE patterns at a graph write boundary.
+func (d *QueryDoc) CypherPipelineCreates(id int32) []NodeRef {
+	if id < 0 || int(id) >= len(d.SelectStmts) || d.SelectStmts[id].CypherWrite == nil {
+		return nil
+	}
+	return d.SelectStmts[id].CypherWrite.CreatePaths
 }
 
 // CypherPipelineWrite describes a SELECT-shaped native Cypher write pipeline.
@@ -311,6 +331,14 @@ func (d *QueryDoc) CypherExpressionParts(ref NodeRef) (string, []NodeRef) {
 	}
 	expr := d.CypherExpressions[ref.ID]
 	return expr.Operator, expr.Operands
+}
+
+// CypherCall returns the read subquery of a CALL pipeline stage.
+func (d *QueryDoc) CypherCall(id int32) NodeRef {
+	if id < 0 || int(id) >= len(d.WithClauses) {
+		return NodeRef{}
+	}
+	return d.WithClauses[id].CallGraph
 }
 
 // CypherUnwind returns the expression and identifier for an UNWIND pipeline stage.
@@ -527,12 +555,13 @@ func (p Projection) CypherProjectionSpan() (uint32, uint32) {
 
 // TableExpr represents a standard relational table.
 type TableExpr struct {
-	ID       int32
-	Start    uint32
-	End      uint32
-	Alias    uint32 // Offset to alias (e.g., 's' in FROM services s), 0 if none
-	AliasEnd uint32
-	TableOID uint32 // Resolved at bind time
+	CallGraph NodeRef
+	ID        int32
+	Start     uint32
+	End       uint32
+	Alias     uint32 // Offset to alias (e.g., 's' in FROM services s), 0 if none
+	AliasEnd  uint32
+	TableOID  uint32 // Resolved at bind time
 	// Derived references a parenthesized SELECT used as a virtual relation in
 	// FROM. IsDerived distinguishes it from a physical table expression.
 	Derived   NodeRef
@@ -564,14 +593,22 @@ type TableExpr struct {
 	RangeEndEnd     uint32
 }
 
+// GraphTableCall exposes the graph subquery of a SQL CALL table source.
+func (t TableExpr) GraphTableCall() NodeRef { return t.CallGraph }
+
 // GraphTable represents the GRAPH_TABLE(...) clause.
 type GraphTable struct {
+	MatchGroup NodeRef
 	ID         int32
 	TableStart uint32 // Offset of the base graph table name
 	TableEnd   uint32
 	TableOID   uint32 // Resolved at bind time
 	MatchPath  NodeRef
 }
+
+// SQLMatchGroup exposes a grouped MATCH on a JOIN or GRAPH_TABLE.
+func (j JoinClause) SQLMatchGroup() NodeRef { return j.MatchGroup }
+func (g GraphTable) SQLMatchGroup() NodeRef { return g.MatchGroup }
 
 // MatchPattern is a native Cypher source evaluated as a clause pipeline. Each path
 // references QueryDoc.MatchPaths in source order. ClauseEnds records the
@@ -727,8 +764,14 @@ func (d *QueryDoc) HasGroupedMergeMatchPrefix() bool {
 }
 
 type MergeAssignment struct {
-	Column NodeRef
-	Value  NodeRef
+	CypherMode string
+	Column     NodeRef
+	Value      NodeRef
+}
+
+// CypherAssignmentMode classifies native SET and REMOVE targets.
+func (a MergeAssignment) CypherAssignmentMode() string {
+	return a.CypherMode
 }
 
 // Edge represents -[e]- or -> graph connections, with optional type annotation.
@@ -822,10 +865,19 @@ type UnaryExpr struct {
 
 // VectorFunc represents SIMILARITY(), ARRAY_COSINE_SIMILARITY(), or VECTOR_DISTANCE().
 type VectorFunc struct {
+	Keyword  uint8
 	ID       int32
 	IsMaxSim bool    // true for SIMILARITY, false for VECTOR_DISTANCE
 	VectorA  NodeRef // Left operand (e.g. Identifier)
 	VectorB  NodeRef // Right operand (e.g. Array or Identifier)
+}
+
+// VectorFunctionKeyword identifies the parsed vector function.
+func (d *QueryDoc) VectorFunctionKeyword(id int32) uint8 {
+	if id < 0 || int(id) >= len(d.VectorFuncs) {
+		return 0
+	}
+	return d.VectorFuncs[id].Keyword
 }
 
 // Identifier represents a column, table, or alias.
@@ -868,12 +920,16 @@ type CaseWhen struct {
 }
 
 type CaseExpr struct {
+	Operand    NodeRef
 	ID         int32
 	WhensStart int32
 	WhensCount int32
 	Else       NodeRef
 	HasElse    bool
 }
+
+// CaseOperand returns the optional input of a simple CASE expression.
+func (c CaseExpr) CaseOperand() NodeRef { return c.Operand }
 
 type FunctionExpr struct {
 	ID              int32
@@ -991,9 +1047,19 @@ type AggregateExpr struct {
 
 // SubqueryExpr represents a parenthesized SELECT subquery.
 type SubqueryExpr struct {
-	ID     int32
-	Stmt   NodeRef // points to a nested SelectStmt
-	Exists bool    // true when parsed from EXISTS (SELECT ...)
+	ID        int32
+	Stmt      NodeRef // points to a nested SelectStmt
+	Exists    bool    // true when parsed from EXISTS (SELECT ...)
+	GraphMode string  // "exists" or "count" for a brace-delimited MATCH
+}
+
+// GraphSubquery identifies a native graph block embedded in an expression.
+func (d *QueryDoc) GraphSubquery(ref NodeRef) (string, NodeRef) {
+	if ref.Kind != NodeKindSubqueryExpr || ref.ID < 0 || int(ref.ID) >= len(d.SubqueryExprs) {
+		return "", NodeRef{}
+	}
+	block := d.SubqueryExprs[ref.ID]
+	return block.GraphMode, block.Stmt
 }
 
 // CreateTableStmt represents CREATE TABLE name (col1 type1, col2 type2, ...).

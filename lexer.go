@@ -214,6 +214,7 @@ const (
 	KindPipe         // | (pattern-comprehension projection separator)
 	KindDetach       // DETACH
 	KindSkip         // SKIP
+	KindCypherRegex  // =~
 )
 
 // Token is a single lexer emission (iterator pattern).
@@ -419,6 +420,10 @@ func (s *Scanner) Next() (Token, bool) {
 		return Token{Start: start, End: s.pos, Kind: KindPipe}, true
 	case '=':
 		s.pos++
+		if int(s.pos) < len(s.src) && s.src[s.pos] == '~' {
+			s.pos++
+			return Token{Start: start, End: s.pos, Kind: KindCypherRegex}, true
+		}
 		return Token{Start: start, End: s.pos, Kind: KindEquals}, true
 	case '>':
 		s.pos++

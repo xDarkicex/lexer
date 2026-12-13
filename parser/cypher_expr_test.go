@@ -36,6 +36,10 @@ func FuzzParseCypherPipelineValues(f *testing.F) {
 		"OPTIONAL MATCH p=(a)-[*1..3]->(b) WITH p UNWIND nodes(p) AS n RETURN n",
 		"MATCH (a),(b) SET a.value = [x IN [1,2] | x+1] DELETE b",
 		"EXPLAIN MATCH (a),(b) MERGE (a)-[:R]->(b) ON MATCH SET b.val = a.val",
+		"WITH recent AS (SELECT id,vec FROM docs AS OF LSN $lsn) MATCH (n {id:recent.id})-[:LINK*1..2]->(m) WHERE vector_distance(m.vec,recent.vec) < 0.3 RETURN m.id",
+		"SELECT d.id FROM docs d AS OF TIMESTAMP $ts WHERE EXISTS { MATCH (d)-->(x) WHERE x.kind = 'invoice' }",
+		"MATCH (n) CALL { MATCH (n)-->(x) RETURN x.id AS id UNION MATCH (n)<--(y) RETURN y.id AS id } RETURN CASE id WHEN 'a' THEN 1 ELSE CASE WHEN id IS NULL THEN 0 ELSE 2 END END",
+		"UNWIND [1,2] AS id CREATE (n:docs {id:id}) SET n += {value:[1] || [2]} REMOVE n.temp RETURN n",
 	} {
 		f.Add(query)
 	}

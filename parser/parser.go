@@ -29,6 +29,8 @@ type Parser struct {
 	pendingProjections  *selectProjections
 	cypher              bool
 	cypherRich          bool
+	cypherReadBlock     bool
+	relationalMatch     bool
 }
 
 // Parse parses a SQL/PGQ byte stream into the provided QueryDoc.
@@ -57,13 +59,13 @@ func Parse(src []byte, doc *QueryDoc) error {
 				doc.ExplainAnalyze = true
 				p.advance()
 			}
-			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith && !p.isCypherMatch() && !p.isCypherUnwind() {
+			if p.curr.Kind != lexer.KindSelect && p.curr.Kind != lexer.KindWith && !p.isCypherMatch() && !p.isCypherUnwind() && !p.isCypherCall() {
 				return fmt.Errorf("EXPLAIN requires a SELECT or MATCH query")
 			}
 			doc.ExplainQueryStart = p.curr.Start
 			var stmtRef NodeRef
 			var err error
-			if p.isCypherMatch() || p.isCypherUnwind() {
+			if p.isCypherMatch() || p.isCypherUnwind() || p.isCypherCall() {
 				stmtRef, err = p.parseCypherMatchStmt()
 			} else {
 				stmtRef, err = p.parseSelectOrWith()
@@ -97,7 +99,7 @@ func Parse(src []byte, doc *QueryDoc) error {
 			}
 			doc.Nodes = append(doc.Nodes, stmtRef)
 		case lexer.KindIdentifier:
-			if !p.isCypherUnwind() {
+			if !p.isCypherUnwind() && !p.isCypherCall() {
 				return fmt.Errorf("unexpected statement: %s", p.src[p.curr.Start:p.curr.End])
 			}
 			stmtRef, err := p.parseCypherMatchStmt()
@@ -121,6 +123,14 @@ func Parse(src []byte, doc *QueryDoc) error {
 		case lexer.KindDelete:
 			return p.parseDeleteStmt()
 		case lexer.KindCreate:
+			if p.next.Kind == lexer.KindLeftParen {
+				ref, err := p.parseCypherMatchStmt()
+				if err != nil {
+					return err
+				}
+				doc.Nodes = append(doc.Nodes, ref)
+				continue
+			}
 			// Peek ahead to distinguish CREATE TABLE vs CREATE INDEX vs CREATE UNIQUE INDEX
 			if p.next.Kind == lexer.KindUnique {
 				// CREATE UNIQUE INDEX
@@ -263,8 +273,14 @@ func (p *Parser) parseSelectOrWith() (NodeRef, error) {
 // multiple paths as a MatchPattern source with clause boundaries.
 func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	sourceStart := p.curr.Start
-	p.cypher, p.cypherRich = true, false
-	defer func() { p.cypher, p.cypherRich = false, false }()
+	if parent := p.pendingProjections; parent != nil && parent.start >= 0 {
+		parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
+		p.doc.Projections = p.doc.Projections[:parent.start]
+		parent.start = -1
+	}
+	savedCypher, savedRich := p.cypher, p.cypherRich
+	p.cypher, p.cypherRich = true, p.cypherReadBlock || p.relationalMatch
+	defer func() { p.cypher, p.cypherRich = savedCypher, savedRich }()
 	var matchRef, where NodeRef
 	var pattern MatchPattern
 	if p.isCypherMatch() {
@@ -313,10 +329,35 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		Offset:      -1,
 		WhereExpr:   where,
 	}
-	stmt.Joins = p.doc.reusableJoinArena(p.arenaCursor)
-	stmt.GroupBy = p.doc.reusableGroupByArena(p.arenaCursor)
-	stmt.OrderTerms = p.doc.reusableOrderTermsArena(p.arenaCursor)
+	arena := p.arenaCursor
 	p.arenaCursor++
+	stmt.Joins = p.doc.reusableJoinArena(arena)
+	stmt.GroupBy = p.doc.reusableGroupByArena(arena)
+	stmt.OrderTerms = p.doc.reusableOrderTermsArena(arena)
+	if p.curr.Kind == lexer.KindAs && p.next.Kind == lexer.KindOf {
+		snapshot := TableExpr{ID: int32(len(p.doc.TableExprs))}
+		if err := p.parseAsOf(&snapshot); err != nil {
+			return NodeRef{}, err
+		}
+		p.doc.TableExprs = append(p.doc.TableExprs, snapshot)
+		stmt.GraphSnapshot = NodeRef{Kind: NodeKindTableExpr, ID: snapshot.ID}
+		p.cypherRich = true
+		if p.curr.Kind == lexer.KindWhere {
+			if where.Kind != NodeKindUnknown {
+				return NodeRef{}, fmt.Errorf("duplicate WHERE on native AS OF MATCH")
+			}
+			p.advance()
+			var err error
+			where, err = p.parseExpr(0)
+			if err != nil {
+				return NodeRef{}, err
+			}
+			stmt.WhereExpr = where
+			if len(pattern.ClauseWheres) > 0 {
+				pattern.ClauseWheres[len(pattern.ClauseWheres)-1] = where
+			}
+		}
+	}
 	if len(pattern.Paths) > 0 {
 		stmt.FromTable = p.appendMatchPattern(pattern)
 	} else if matchRef.Kind != NodeKindUnknown {
@@ -333,12 +374,14 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	// A native Cypher pipe keeps the same graph source and stores each WITH
 	// boundary on the SELECT statement. The executor consumes these clauses
 	// before evaluating the final RETURN projection.
-	pipeStart := int32(len(p.doc.WithClauses))
-	for p.curr.Kind == lexer.KindWith || p.isCypherUnwind() {
+	var pipeline []WithClause
+	for p.curr.Kind == lexer.KindWith || p.isCypherUnwind() || p.isCypherCall() {
 		var clause WithClause
 		var err error
 		if p.isCypherUnwind() {
 			clause, err = p.parseCypherUnwind()
+		} else if p.isCypherCall() {
+			clause.CallGraph, err = p.parseCypherGraphSubquery("call")
 		} else {
 			clause, err = p.parseCypherWithClause()
 		}
@@ -364,19 +407,24 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 				}
 			}
 		}
-		p.doc.WithClauses = append(p.doc.WithClauses, clause)
+		pipeline = append(pipeline, clause)
 	}
-	stmt.PipeWithStart = pipeStart
-	stmt.PipeWithCount = int32(len(p.doc.WithClauses)) - pipeStart
+	stmt.PipeWithStart = int32(len(p.doc.WithClauses))
+	stmt.PipeWithCount = int32(len(pipeline))
+	for i := range pipeline {
+		pipeline[i].ID = stmt.PipeWithStart + int32(i)
+	}
+	p.doc.WithClauses = append(p.doc.WithClauses, pipeline...)
 	if p.curr.Kind == lexer.KindMerge {
 		if stmt.FromTable.Kind == NodeKindUnknown {
 			stmt.FromTable = p.appendMatchPattern(MatchPattern{})
 		}
 		stmt.SourceEnd = p.curr.Start
+		stmt.ID = int32(len(p.doc.SelectStmts))
 		p.doc.SelectStmts = append(p.doc.SelectStmts, stmt)
-		p.doc.joinArenas[p.arenaCursor-1] = stmt.Joins
-		p.doc.groupByArenas[p.arenaCursor-1] = stmt.GroupBy
-		p.doc.orderTermsArenas[p.arenaCursor-1] = stmt.OrderTerms
+		p.doc.joinArenas[arena] = stmt.Joins
+		p.doc.groupByArenas[arena] = stmt.GroupBy
+		p.doc.orderTermsArenas[arena] = stmt.OrderTerms
 		ref, err := p.parseMergeStmt()
 		if err != nil {
 			return NodeRef{}, err
@@ -384,8 +432,7 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		p.doc.MergeStmts[ref.ID].PrefixPipeline = NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}
 		return ref, nil
 	}
-	switch p.curr.Kind {
-	case lexer.KindSet, lexer.KindDelete, lexer.KindDetach:
+	if p.curr.Kind == lexer.KindCreate || p.curr.Kind == lexer.KindSet || p.curr.Kind == lexer.KindDelete || p.curr.Kind == lexer.KindDetach || p.isCypherRemove() {
 		write, err := p.parseCypherWrite()
 		if err != nil {
 			return NodeRef{}, err
@@ -396,10 +443,12 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	hasReturn := p.curr.Kind == lexer.KindReturn
 	if hasReturn {
 		p.advance()
+	} else if p.cypherReadBlock && p.curr.Kind == lexer.KindRightBrace && stmt.CypherWrite == nil {
+		// EXISTS and COUNT consume matches without requiring a projection.
 	} else if stmt.CypherWrite == nil {
 		return NodeRef{}, fmt.Errorf("MATCH requires RETURN")
 	} else if p.curr.Kind != lexer.KindEOF && (p.curr.Kind != lexer.KindError || p.src[p.curr.Start] != ';') {
-		return NodeRef{}, fmt.Errorf("unexpected token after Cypher write: %v", p.curr.Kind)
+		return NodeRef{}, fmt.Errorf("unsupported clause after Cypher write: %v", p.curr.Kind)
 	}
 	if p.curr.Kind == lexer.KindDistinct {
 		stmt.Distinct = true
@@ -407,7 +456,7 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 		p.advance()
 	}
 	local := make([]Projection, 0, 4)
-	for p.curr.Kind != lexer.KindEOF && p.curr.Kind != lexer.KindOrder &&
+	for (hasReturn || stmt.CypherWrite != nil) && p.curr.Kind != lexer.KindEOF && p.curr.Kind != lexer.KindOrder &&
 		p.curr.Kind != lexer.KindLimit && p.curr.Kind != lexer.KindOffset && p.curr.Kind != lexer.KindSkip &&
 		!(stmt.CypherWrite != nil && p.curr.Kind == lexer.KindError && p.src[p.curr.Start] == ';') {
 		proj, err := p.parseProjection()
@@ -494,10 +543,11 @@ func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	if stmt.SourceEnd == 0 || stmt.SourceEnd > uint32(len(p.src)) {
 		stmt.SourceEnd = uint32(len(p.src))
 	}
+	stmt.ID = int32(len(p.doc.SelectStmts))
 	p.doc.SelectStmts = append(p.doc.SelectStmts, stmt)
-	p.doc.joinArenas[p.arenaCursor-1] = stmt.Joins
-	p.doc.groupByArenas[p.arenaCursor-1] = stmt.GroupBy
-	p.doc.orderTermsArenas[p.arenaCursor-1] = stmt.OrderTerms
+	p.doc.joinArenas[arena] = stmt.Joins
+	p.doc.groupByArenas[arena] = stmt.GroupBy
+	p.doc.orderTermsArenas[arena] = stmt.OrderTerms
 	return NodeRef{Kind: NodeKindSelectStmt, ID: stmt.ID}, nil
 }
 
@@ -1110,12 +1160,24 @@ func (p *Parser) parseWithSelect() (NodeRef, error) {
 		}
 		p.advance()
 	}
-	if p.curr.Kind != lexer.KindSelect {
-		return NodeRef{}, fmt.Errorf("expected SELECT after CTE, got %v", p.curr.Kind)
+	var selectRef NodeRef
+	var err error
+	switch {
+	case p.curr.Kind == lexer.KindSelect:
+		selectRef, err = p.parseSelectStmt()
+	case p.isCypherMatch() && !recursive:
+		saved := p.relationalMatch
+		p.relationalMatch = true
+		selectRef, err = p.parseCypherMatchStmt()
+		p.relationalMatch = saved
+		if err == nil && selectRef.Kind != NodeKindSelectStmt {
+			return NodeRef{}, fmt.Errorf("unsupported write after a relational CTE")
+		}
+	default:
+		return NodeRef{}, fmt.Errorf("expected SELECT or MATCH after CTE, got %v", p.curr.Kind)
 	}
-	selectRef, err := p.parseSelectStmt()
 	if err != nil {
-		return NodeRef{}, fmt.Errorf("in outer SELECT: %w", err)
+		return NodeRef{}, fmt.Errorf("in outer CTE query: %w", err)
 	}
 	if selectRef.Kind == NodeKindSelectStmt {
 		stmt := &p.doc.SelectStmts[selectRef.ID]
@@ -1580,7 +1642,43 @@ func isStringToken(k lexer.Kind) bool {
 	return k == lexer.KindString || k == lexer.KindEscapeString
 }
 
+func (p *Parser) parseAsOf(t *TableExpr) error {
+	if p.curr.Kind != lexer.KindAs || p.next.Kind != lexer.KindOf {
+		return nil
+	}
+	p.advance() // consume AS
+	p.advance() // consume OF
+	if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("lsn")) {
+		p.advance() // consume LSN
+		if !isStringToken(p.curr.Kind) && p.curr.Kind != lexer.KindNumber && p.curr.Kind != lexer.KindIdentifier && p.curr.Kind != lexer.KindParam {
+			return fmt.Errorf("expected LSN literal or parameter after AS OF LSN")
+		}
+		t.TemporalLSN = true
+		t.LSNStart = p.curr.Start
+		t.LSNEnd = p.curr.End
+		p.advance()
+		return nil
+	}
+	if err := p.expect(lexer.KindTimestamp); err != nil {
+		return fmt.Errorf("expected TIMESTAMP after AS OF, got %v", p.curr.Kind)
+	}
+	// A timestamp may be a literal or a native $N/@name parameter.
+	// The optimizer resolves the latter from the bound ParameterSet.
+	if !isStringToken(p.curr.Kind) && p.curr.Kind != lexer.KindIdentifier && p.curr.Kind != lexer.KindParam {
+		return fmt.Errorf("expected timestamp literal or parameter after AS OF TIMESTAMP")
+	}
+	t.Temporal = true
+	t.TimestampStart = p.curr.Start
+	t.TimestampEnd = p.curr.End
+	p.advance()
+	return nil
+}
+
 func (p *Parser) parseTableExpr() (NodeRef, error) {
+	if p.isCypherCall() {
+		return p.parseSQLGraphCall()
+	}
+
 	if p.curr.Kind == lexer.KindGraphTable {
 		p.advance()
 		return p.parseGraphTable()
@@ -1708,42 +1806,12 @@ func (p *Parser) parseTableExpr() (NodeRef, error) {
 			t.End = p.curr.End
 			p.advance()
 		}
-		parseTemporal := func() error {
-			if p.curr.Kind != lexer.KindAs || p.next.Kind != lexer.KindOf {
-				return nil
-			}
-			p.advance() // consume AS
-			p.advance() // consume OF
-			if p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("lsn")) {
-				p.advance() // consume LSN
-				if !isStringToken(p.curr.Kind) && p.curr.Kind != lexer.KindNumber && p.curr.Kind != lexer.KindIdentifier && p.curr.Kind != lexer.KindParam {
-					return fmt.Errorf("expected LSN literal or parameter after AS OF LSN")
-				}
-				t.TemporalLSN = true
-				t.LSNStart = p.curr.Start
-				t.LSNEnd = p.curr.End
-				p.advance()
-				return nil
-			}
-			if err := p.expect(lexer.KindTimestamp); err != nil {
-				return fmt.Errorf("expected TIMESTAMP after AS OF, got %v", p.curr.Kind)
-			}
-			// A timestamp may be a literal or a native $N/@name parameter.
-			// The optimizer resolves the latter from the bound ParameterSet.
-			if !isStringToken(p.curr.Kind) && p.curr.Kind != lexer.KindIdentifier && p.curr.Kind != lexer.KindParam {
-				return fmt.Errorf("expected timestamp literal or parameter after AS OF TIMESTAMP")
-			}
-			t.Temporal = true
-			t.TimestampStart = p.curr.Start
-			t.TimestampEnd = p.curr.End
-			p.advance()
-			return nil
-		}
+
 		// Accept both PostgreSQL-style placements used by clients:
 		//   table alias AS OF TIMESTAMP value
 		//   table AS OF TIMESTAMP value alias
 		if p.curr.Kind == lexer.KindAs && p.next.Kind == lexer.KindOf {
-			if err := parseTemporal(); err != nil {
+			if err := p.parseAsOf(&t); err != nil {
 				return NodeRef{}, err
 			}
 		}
@@ -1762,7 +1830,7 @@ func (p *Parser) parseTableExpr() (NodeRef, error) {
 			p.advance()
 		}
 		if !t.Temporal && !t.TemporalLSN {
-			if err := parseTemporal(); err != nil {
+			if err := p.parseAsOf(&t); err != nil {
 				return NodeRef{}, err
 			}
 		}
@@ -1788,15 +1856,20 @@ func (p *Parser) parseGraphTable() (NodeRef, error) {
 	gt.TableEnd = p.curr.End
 	p.advance()
 
-	if err := p.expect(lexer.KindMatch); err != nil {
-		return NodeRef{}, err
+	if !p.isCypherMatch() {
+		return NodeRef{}, fmt.Errorf("GRAPH_TABLE requires MATCH")
 	}
-
-	matchRef, err := p.parseMatchPath()
+	matchRef, group, where, err := p.parseCypherMatchClauses()
 	if err != nil {
 		return NodeRef{}, err
 	}
 	gt.MatchPath = matchRef
+	if len(group.Paths) > 0 || where.Kind != NodeKindUnknown || p.doc.MatchPaths[matchRef.ID].Shortest {
+		if len(group.Paths) == 0 {
+			group = MatchPattern{Paths: []NodeRef{matchRef}, ClauseEnds: []int{1}, ClauseWheres: []NodeRef{where}}
+		}
+		gt.MatchGroup = p.appendMatchPattern(group)
+	}
 
 	if err := p.expect(lexer.KindRightParen); err != nil {
 		return NodeRef{}, err
@@ -2408,6 +2481,14 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 		}
 
 	case lexer.KindCount, lexer.KindSum, lexer.KindAvg, lexer.KindMin, lexer.KindMax:
+		if p.curr.Kind == lexer.KindCount && p.next.Kind == lexer.KindLeftBrace {
+			var err error
+			left, err = p.parseCypherGraphSubquery("count")
+			if err != nil {
+				return NodeRef{}, err
+			}
+			break
+		}
 		var err error
 		left, err = p.parseAggregate()
 		if err != nil {
@@ -2468,7 +2549,8 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 			p.advance()
 			break
 		}
-		isSim := p.curr.Kind == lexer.KindSimilarity || p.curr.Kind == lexer.KindArrayCosineSimilarity
+		keyword := p.curr.Kind
+		isSim := keyword == lexer.KindSimilarity || keyword == lexer.KindArrayCosineSimilarity
 		p.advance()
 		if err := p.expect(lexer.KindLeftParen); err != nil {
 			return NodeRef{}, err
@@ -2490,6 +2572,7 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 		}
 
 		vf := VectorFunc{
+			Keyword:  uint8(keyword),
 			ID:       int32(len(p.doc.VectorFuncs)),
 			IsMaxSim: isSim,
 			VectorA:  vecA,
@@ -2528,7 +2611,11 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 			return NodeRef{}, err
 		}
 	case lexer.KindCase:
-		return p.parseCaseExpr()
+		var err error
+		left, err = p.parseCaseExpr()
+		if err != nil {
+			return NodeRef{}, err
+		}
 	case lexer.KindNumber:
 		num := Number{
 			ID:    int32(len(p.doc.Numbers)),
@@ -2635,6 +2722,14 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 		left = NodeRef{Kind: NodeKindShortestPath, ID: sp.ID}
 
 	case lexer.KindExists:
+		if p.next.Kind == lexer.KindLeftBrace {
+			var err error
+			left, err = p.parseCypherGraphSubquery("exists")
+			if err != nil {
+				return NodeRef{}, err
+			}
+			break
+		}
 		// EXISTS (SELECT ...) is a subquery expression with an explicit
 		// marker; keeping it in the expression arena avoids SQL rewriting.
 		p.advance() // consume EXISTS
@@ -2706,6 +2801,23 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 				return NodeRef{}, err
 			}
 			continue
+		}
+		if p.cypher {
+			if operator, count := p.cypherStringOperator(); count > 0 {
+				compare := operatorPrecedence(lexer.KindEquals)
+				if compare <= precedence {
+					break
+				}
+				for range count {
+					p.advance()
+				}
+				right, err := p.parseExpr(compare)
+				if err != nil {
+					return NodeRef{}, err
+				}
+				left = p.cypherExpr(operator, left, right)
+				continue
+			}
 		}
 		// PostgreSQL/SQLAlchemy JSONB subscripting (`payload['profile']`) is
 		// equivalent to JSON value extraction. Lower it to the existing JSON
@@ -2801,6 +2913,15 @@ func (p *Parser) parseExprInner(precedence int) (NodeRef, error) {
 		}
 		op := p.curr.Kind
 		p.advance() // consume op
+
+		if p.cypher && op == lexer.KindConcat {
+			right, err := p.parseExpr(prec)
+			if err != nil {
+				return NodeRef{}, err
+			}
+			left = p.cypherExpr("concat", left, right)
+			continue
+		}
 
 		switch op {
 		case lexer.KindBetween:
@@ -3043,7 +3164,7 @@ func (p *Parser) parseAggregate() (NodeRef, error) {
 func (p *Parser) parseFunctionExpr() (NodeRef, error) {
 	if p.cypher {
 		switch strings.ToLower(string(p.src[p.curr.Start:p.curr.End])) {
-		case "nodes", "relationships", "length", "size", "collect", "coalesce", "type":
+		case "nodes", "relationships", "length", "size", "collect", "coalesce", "type", "range", "keys", "head", "last", "tostring", "tointeger", "tofloat":
 			p.cypherRich = true
 		}
 	}
@@ -3290,7 +3411,16 @@ func (p *Parser) parseWindowFrameBound() (WindowFrameBound, error) {
 
 func (p *Parser) parseCaseExpr() (NodeRef, error) {
 	p.advance() // CASE
-	ce := CaseExpr{ID: int32(len(p.doc.CaseExprs)), WhensStart: int32(len(p.doc.CaseWhens))}
+	var ce CaseExpr
+	if p.curr.Kind != lexer.KindWhen {
+		var err error
+		ce.Operand, err = p.parseExpr(0)
+		if err != nil {
+			return NodeRef{}, err
+		}
+		p.cypherRich = p.cypherRich || p.cypher
+	}
+	var whens []CaseWhen
 	for p.curr.Kind == lexer.KindWhen {
 		p.advance()
 		condition, err := p.parseExpr(0)
@@ -3304,10 +3434,9 @@ func (p *Parser) parseCaseExpr() (NodeRef, error) {
 		if err != nil {
 			return NodeRef{}, err
 		}
-		p.doc.CaseWhens = append(p.doc.CaseWhens, CaseWhen{Condition: condition, Value: value})
-		ce.WhensCount++
+		whens = append(whens, CaseWhen{Condition: condition, Value: value})
 	}
-	if ce.WhensCount == 0 {
+	if len(whens) == 0 {
 		return NodeRef{}, errors.New("CASE requires at least one WHEN clause")
 	}
 	if p.curr.Kind == lexer.KindElse {
@@ -3322,6 +3451,9 @@ func (p *Parser) parseCaseExpr() (NodeRef, error) {
 	if err := p.expect(lexer.KindEnd); err != nil {
 		return NodeRef{}, err
 	}
+	ce.ID = int32(len(p.doc.CaseExprs))
+	ce.WhensStart, ce.WhensCount = int32(len(p.doc.CaseWhens)), int32(len(whens))
+	p.doc.CaseWhens = append(p.doc.CaseWhens, whens...)
 	p.doc.CaseExprs = append(p.doc.CaseExprs, ce)
 	return NodeRef{Kind: NodeKindCaseExpr, ID: ce.ID}, nil
 }
@@ -5068,12 +5200,29 @@ func (p *Parser) parseJoinClause() (JoinClause, error) {
 	// No table name — the join is defined entirely by the match path.
 	if p.curr.Kind == lexer.KindMatch {
 		p.advance()
-		matchRef, err := p.parseMatchPath()
+		matchRef, err := p.parseCypherPath()
 		if err != nil {
 			return JoinClause{}, err
 		}
 		jc.MatchPath = matchRef
 		jc.Optional = optional
+		if path := p.doc.MatchPaths[matchRef.ID]; p.curr.Kind == lexer.KindComma || path.Shortest {
+			group := MatchPattern{Paths: []NodeRef{matchRef}}
+			for p.curr.Kind == lexer.KindComma {
+				p.advance()
+				ref, err := p.parseCypherPath()
+				if err != nil {
+					return JoinClause{}, fmt.Errorf("JOIN MATCH path after comma: %w", err)
+				}
+				group.Paths = append(group.Paths, ref)
+			}
+			group.ClauseEnds = []int{len(group.Paths)}
+			group.ClauseWheres = []NodeRef{{}}
+			if jc.Type == JoinLeft {
+				group.ClauseOptional = []bool{true}
+			}
+			jc.MatchGroup = p.appendMatchPattern(group)
+		}
 		// Optional ON clause after the match path: JOIN MATCH (...) ON s.id = x.id
 		if p.curr.Kind == lexer.KindOn {
 			p.advance()
@@ -5087,7 +5236,7 @@ func (p *Parser) parseJoinClause() (JoinClause, error) {
 	}
 
 	// Derived table JOIN: JOIN (SELECT ...) [AS] alias ON ...
-	if p.curr.Kind == lexer.KindLeftParen && p.next.Kind == lexer.KindSelect {
+	if p.isCypherCall() || p.curr.Kind == lexer.KindLeftParen && p.next.Kind == lexer.KindSelect {
 		ref, err := p.parseTableExpr()
 		if err != nil {
 			return JoinClause{}, err

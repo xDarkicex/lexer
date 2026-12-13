@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
+      - name: Fuzz the Cypher pipeline parser
+        run: go test ./parser -run '^$' -fuzz '^FuzzParseCypherPipelineValues$' -fuzztime=10s -parallel=2
       - name: Install QEMU user-mode emulator
         run: |
           sudo apt-get update

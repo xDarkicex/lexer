@@ -161,16 +161,42 @@ func (p *Parser) parseCypherSubscript(input NodeRef) (NodeRef, error) {
 	return p.cypherExpr("index", input, first), nil
 }
 
+func (p *Parser) isCypherRemove() bool {
+	return p.curr.Kind == lexer.KindIdentifier && bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("remove"))
+}
+
 func (p *Parser) parseCypherWrite() (CypherWriteClause, error) {
-	var write CypherWriteClause
-	if p.curr.Kind == lexer.KindSet {
+	write := CypherWriteClause{SetStart: int32(len(p.doc.MergeAssignments))}
+	for p.curr.Kind == lexer.KindCreate {
 		p.advance()
-		write.SetStart = int32(len(p.doc.MergeAssignments))
-		if err := p.parseMergeAssignmentList(); err != nil {
-			return write, err
+		for {
+			path, err := p.parseCypherPath()
+			if err != nil {
+				return write, fmt.Errorf("CREATE pattern: %w", err)
+			}
+			write.CreatePaths = append(write.CreatePaths, path)
+			if p.curr.Kind != lexer.KindComma {
+				break
+			}
+			p.advance()
 		}
-		write.SetCount = int32(len(p.doc.MergeAssignments)) - write.SetStart
 	}
+	for p.curr.Kind == lexer.KindSet || p.isCypherRemove() {
+		remove := p.isCypherRemove()
+		p.advance()
+		for {
+			assignment, err := p.parseCypherAssignment(remove)
+			if err != nil {
+				return write, err
+			}
+			p.doc.MergeAssignments = append(p.doc.MergeAssignments, assignment)
+			if p.curr.Kind != lexer.KindComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	write.SetCount = int32(len(p.doc.MergeAssignments)) - write.SetStart
 	if p.curr.Kind == lexer.KindDetach {
 		write.Detach = true
 		p.advance()
@@ -192,6 +218,41 @@ func (p *Parser) parseCypherWrite() (CypherWriteClause, error) {
 		}
 	}
 	return write, nil
+}
+
+func (p *Parser) parseCypherAssignment(remove bool) (MergeAssignment, error) {
+	if !isColumnToken(p.curr.Kind) {
+		return MergeAssignment{}, fmt.Errorf("SET or REMOVE requires an entity alias")
+	}
+	target := p.takeCypherIdentifier()
+	assignment := MergeAssignment{Column: target}
+	if p.curr.Kind == lexer.KindDot {
+		p.advance()
+		if !isIdentifierLike(p.curr.Kind) {
+			return assignment, fmt.Errorf("expected a graph property name")
+		}
+		column := &p.doc.Identifiers[target.ID]
+		column.QualStart, column.QualEnd = column.Start, column.End
+		column.Start, column.End = p.curr.Start, p.curr.End
+		p.advance()
+		if remove {
+			assignment.CypherMode = "remove"
+			return assignment, nil
+		}
+	} else if remove {
+		return assignment, fmt.Errorf("unsupported REMOVE target: expected alias.property")
+	} else if p.curr.Kind == lexer.KindPlus && p.next.Kind == lexer.KindEquals {
+		assignment.CypherMode = "merge_map"
+		p.advance()
+	} else {
+		assignment.CypherMode = "replace_map"
+	}
+	if err := p.expect(lexer.KindEquals); err != nil {
+		return assignment, fmt.Errorf("SET: %w", err)
+	}
+	value, err := p.parseExpr(0)
+	assignment.Value = value
+	return assignment, err
 }
 
 // The vector operators also accept the SQL source-backed numeric vector literal.
@@ -235,4 +296,115 @@ func (p *Parser) cypherPatternComprehensionAhead() bool {
 			return false
 		}
 	}
+}
+
+func (p *Parser) isCypherCall() bool {
+	return p.curr.Kind == lexer.KindIdentifier && p.next.Kind == lexer.KindLeftBrace &&
+		bytes.EqualFold(p.src[p.curr.Start:p.curr.End], []byte("call"))
+}
+
+func (p *Parser) parseSQLGraphCall() (NodeRef, error) {
+	start := p.curr.Start
+	call, err := p.parseCypherGraphSubquery("call")
+	if err != nil {
+		return NodeRef{}, err
+	}
+	if p.curr.Kind == lexer.KindAs {
+		p.advance()
+	}
+	if !isColumnToken(p.curr.Kind) {
+		return NodeRef{}, fmt.Errorf("SQL CALL requires a relation alias")
+	}
+	table := TableExpr{ID: int32(len(p.doc.TableExprs)), Start: start, End: p.curr.Start,
+		Alias: p.curr.Start, AliasEnd: p.curr.End, IsDerived: true,
+		Derived: p.doc.SubqueryExprs[call.ID].Stmt, CallGraph: call,
+	}
+	p.advance()
+	p.doc.TableExprs = append(p.doc.TableExprs, table)
+	return NodeRef{Kind: NodeKindTableExpr, ID: table.ID}, nil
+}
+
+func (p *Parser) parseCypherGraphSubquery(mode string) (NodeRef, error) {
+	p.advance() // EXISTS, COUNT, or CALL
+	p.advance() // {
+	stmt, err := p.parseCypherReadMatch()
+	if err != nil {
+		return NodeRef{}, err
+	}
+	if mode == "call" && p.doc.SelectStmts[stmt.ID].ProjectionsCount == 0 {
+		return NodeRef{}, fmt.Errorf("read-only CALL requires RETURN")
+	}
+	branch := stmt
+	for p.curr.Kind == lexer.KindUnion {
+		if p.doc.SelectStmts[branch.ID].ProjectionsCount == 0 {
+			return NodeRef{}, fmt.Errorf("UNION branches in graph blocks require RETURN")
+		}
+		p.advance()
+		all := p.curr.Kind == lexer.KindAll
+		if all || p.curr.Kind == lexer.KindDistinct {
+			p.advance()
+		}
+		next, err := p.parseCypherReadMatch()
+		if err != nil {
+			return NodeRef{}, err
+		}
+		if p.doc.SelectStmts[next.ID].ProjectionsCount != p.doc.SelectStmts[stmt.ID].ProjectionsCount {
+			return NodeRef{}, fmt.Errorf("UNION branches in graph blocks require matching projections")
+		}
+		current := &p.doc.SelectStmts[branch.ID]
+		current.SetOp, current.SetOpAll, current.UnionNext = SetOpUnion, all, next
+		branch = next
+	}
+	if p.curr.Kind != lexer.KindRightBrace {
+		return NodeRef{}, fmt.Errorf("unsupported clause after MATCH in graph subquery")
+	}
+	p.advance()
+	p.cypherRich = p.cypherRich || p.cypher
+	ref := NodeRef{Kind: NodeKindSubqueryExpr, ID: int32(len(p.doc.SubqueryExprs))}
+	p.doc.SubqueryExprs = append(p.doc.SubqueryExprs, SubqueryExpr{ID: ref.ID, Stmt: stmt, Exists: mode == "exists", GraphMode: mode})
+	return ref, nil
+}
+
+func (p *Parser) parseCypherReadMatch() (NodeRef, error) {
+	if p.depth >= maxParseDepth {
+		return NodeRef{}, errParseDepth
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+	if !p.isCypherMatch() {
+		return NodeRef{}, fmt.Errorf("unsupported graph subquery: expected MATCH")
+	}
+	saved := p.cypherReadBlock
+	p.cypherReadBlock = true
+	stmt, err := p.parseCypherMatchStmt()
+	p.cypherReadBlock = saved
+	if err != nil {
+		return NodeRef{}, err
+	}
+	if stmt.Kind != NodeKindSelectStmt || p.doc.SelectStmts[stmt.ID].CypherWrite != nil {
+		return NodeRef{}, fmt.Errorf("unsupported write in graph subquery")
+	}
+	return stmt, nil
+}
+
+func (p *Parser) cypherStringOperator() (string, int) {
+	if p.curr.Kind == lexer.KindCypherRegex {
+		return "regex", 1
+	}
+	if p.curr.Kind != lexer.KindIdentifier {
+		return "", 0
+	}
+	word := p.src[p.curr.Start:p.curr.End]
+	if bytes.EqualFold(word, []byte("contains")) {
+		return "contains", 1
+	}
+	if p.next.Kind == lexer.KindWith {
+		if bytes.EqualFold(word, []byte("starts")) {
+			return "starts", 2
+		}
+		if bytes.EqualFold(word, []byte("ends")) {
+			return "ends", 2
+		}
+	}
+	return "", 0
 }
