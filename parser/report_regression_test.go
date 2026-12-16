@@ -283,3 +283,53 @@ func TestParseEdgeQuantifierBounds(t *testing.T) {
 		t.Fatalf("unexpected edges: %#v", doc.Edges)
 	}
 }
+
+func TestSelectProjectionStateSteadyStateAllocations(t *testing.T) {
+	for _, query := range []string{
+		"SELECT id FROM docs WHERE id = $1",
+		"SELECT id FROM VERSIONS OF docs BETWEEN TIMESTAMP '2024-01-01' AND TIMESTAMP '2024-02-01'",
+		"SELECT a.id FROM docs a JOIN docs b ON a.id = b.id",
+		"SELECT x.id FROM docs s JOIN MATCH (s)-[e]->(x)",
+		"SELECT 11, (SELECT 21, (SELECT 31), 22), 12 FROM (SELECT 41) AS t UNION SELECT 51, 52",
+	} {
+		t.Run(query, func(t *testing.T) {
+			src := []byte(query)
+			var doc QueryDoc
+			if err := Parse(src, &doc); err != nil {
+				t.Fatal(err)
+			}
+			allocs := testing.AllocsPerRun(100, func() {
+				if err := Parse(src, &doc); err != nil {
+					panic(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("steady-state allocations = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestProjectionStateReuseAfterNestedError(t *testing.T) {
+	var doc QueryDoc
+	valid := []byte("SELECT 11, (SELECT 21, (SELECT 31), 22), 12")
+	invalid := []byte("SELECT 11, (SELECT 21, (SELECT FROM))")
+	for i := 0; i < 3; i++ {
+		if err := Parse(invalid, &doc); err == nil {
+			t.Fatal("expected nested SELECT error")
+		}
+		if err := Parse(valid, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.SelectStmts) != 3 || len(doc.Projections) != 7 {
+			t.Fatalf("unexpected arenas after reuse: %d SELECTs, %d projections", len(doc.SelectStmts), len(doc.Projections))
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := Parse(valid, &doc); err != nil {
+			panic(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("allocations after error and reuse = %v, want 0", allocs)
+	}
+}
