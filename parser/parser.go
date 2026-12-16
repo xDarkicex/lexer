@@ -26,7 +26,7 @@ type Parser struct {
 	functionArgsScratch []NodeRef
 	arenaCursor         int
 	depth               int
-	pendingProjections  *selectProjections
+	projectionDepth     int
 	cypher              bool
 	cypherRich          bool
 	cypherReadBlock     bool
@@ -273,10 +273,13 @@ func (p *Parser) parseSelectOrWith() (NodeRef, error) {
 // multiple paths as a MatchPattern source with clause boundaries.
 func (p *Parser) parseCypherMatchStmt() (NodeRef, error) {
 	sourceStart := p.curr.Start
-	if parent := p.pendingProjections; parent != nil && parent.start >= 0 {
-		parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
-		p.doc.Projections = p.doc.Projections[:parent.start]
-		parent.start = -1
+	if p.projectionDepth > 0 {
+		parent := &p.doc.projectionStates[p.projectionDepth-1]
+		if parent.start >= 0 {
+			parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
+			p.doc.Projections = p.doc.Projections[:parent.start]
+			parent.start = -1
+		}
 	}
 	savedCypher, savedRich := p.cypher, p.cypherRich
 	p.cypher, p.cypherRich = true, p.cypherReadBlock || p.relationalMatch
@@ -1201,19 +1204,27 @@ func (p *Parser) parseSelectStmt() (ref NodeRef, err error) {
 		return NodeRef{}, errParseDepth
 	}
 	p.depth++
-	parent := p.pendingProjections
-	if parent != nil && parent.start >= 0 {
-		parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
-		p.doc.Projections = p.doc.Projections[:parent.start]
-		parent.start = -1
+	index := p.projectionDepth
+	if index > 0 {
+		parent := &p.doc.projectionStates[index-1]
+		if parent.start >= 0 {
+			parent.spilled = append(parent.spilled, p.doc.Projections[parent.start:]...)
+			p.doc.Projections = p.doc.Projections[:parent.start]
+			parent.start = -1
+		}
 	}
-	pending := selectProjections{start: len(p.doc.Projections)}
-	p.pendingProjections = &pending
+	if index == len(p.doc.projectionStates) {
+		p.doc.projectionStates = append(p.doc.projectionStates, selectProjections{})
+	}
+	p.doc.projectionStates[index].start = len(p.doc.Projections)
+	p.doc.projectionStates[index].spilled = p.doc.projectionStates[index].spilled[:0]
+	p.projectionDepth++
 	defer func() {
+		pending := &p.doc.projectionStates[index]
 		if err != nil && pending.start >= 0 {
 			p.doc.Projections = p.doc.Projections[:pending.start]
 		}
-		p.pendingProjections = parent
+		p.projectionDepth--
 		p.depth--
 	}()
 
@@ -1246,6 +1257,7 @@ func (p *Parser) parseSelectStmt() (ref NodeRef, err error) {
 		if err != nil {
 			return NodeRef{}, err
 		}
+		pending := &p.doc.projectionStates[index]
 		if pending.start >= 0 {
 			p.doc.Projections = append(p.doc.Projections, proj)
 		} else {
@@ -1531,6 +1543,7 @@ func (p *Parser) parseSelectStmt() (ref NodeRef, err error) {
 	if stmt.ID < int32(len(p.doc.SelectStmts)) {
 		stmt.ID = int32(len(p.doc.SelectStmts))
 	}
+	pending := &p.doc.projectionStates[index]
 	projections := pending.spilled
 	if pending.start >= 0 {
 		projections = p.doc.Projections[pending.start:]

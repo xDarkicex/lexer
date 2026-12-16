@@ -67,6 +67,11 @@ func BenchmarkFindByte_64K_LastByte(b *testing.B) {
 	// Target at the very end — forces walking the whole word stream.
 	src := benchInput(b)
 	target := byte('z')
+	for i := range src {
+		if src[i] == target {
+			src[i] = 'x'
+		}
+	}
 	src[len(src)-1] = target
 	b.ReportAllocs()
 	b.ResetTimer()

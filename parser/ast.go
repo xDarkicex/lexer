@@ -136,6 +136,7 @@ type QueryDoc struct {
 	// Reusable per-SELECT backing arenas. Each SELECT gets an independent
 	// arena so nested SELECT parsing cannot invalidate or merge a parent
 	// statement's Joins, GroupBy, or OrderTerms slices.
+	projectionStates []selectProjections
 	joinArenas       [][]JoinClause
 	groupByArenas    [][]NodeRef
 	orderTermsArenas [][]OrderTerm
